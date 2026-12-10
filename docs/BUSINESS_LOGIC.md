@@ -1,4 +1,4 @@
-# Deliverable C: How the agent decides (draft)
+# How the agent decides: business logic
 
 > Principle: **the language model talks; the business engine decides.** Every rule below is deterministic Python (`marico_agent/`), unit-tested, and tunable from one file (`config.py`).
 

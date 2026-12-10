@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import os
+import re
 import time
 from dataclasses import dataclass
 
@@ -50,8 +51,10 @@ class LLMReply:
     failovers: list[str]   # providers skipped or failed on this request, with reason
 
 
-def _providers_from_env() -> list[Provider]:
-    order = [p.strip().upper() for p in os.getenv("LLM_PROVIDER_ORDER", "gemini,cerebras,groq").split(",") if p.strip()]
+def _providers_from_env(names: list[str] | None = None) -> list[Provider]:
+    """Providers in LLM_PROVIDER_ORDER, or exactly `names` (the eval can use providers the live chain doesn't)."""
+    order = [n.upper() for n in names] if names else \
+        [p.strip().upper() for p in os.getenv("LLM_PROVIDER_ORDER", "gemini,cerebras,groq").split(",") if p.strip()]
     out = []
     for name in order:
         key = os.getenv(f"{name}_API_KEY", "").strip()
@@ -65,7 +68,7 @@ def _providers_from_env() -> list[Provider]:
 def _clean_for(provider: str, messages: list[dict]) -> list[dict]:
     """Gemini needs its `extra_content` (thought signatures) echoed back; other
     providers may reject unknown fields, so strip them there."""
-    if provider == "gemini":
+    if provider.startswith("gemini"):   # gemini, gemini2, ... (extra projects)
         return messages
     cleaned = []
     for m in messages:
@@ -80,10 +83,7 @@ class LLM:
     def __init__(self, providers: list[Provider] | None = None, only: list[str] | None = None):
         """`only` restricts and orders providers by name, e.g. only=["gemini", "groq"]."""
         if providers is None:
-            providers = _providers_from_env()
-            if only:
-                by_name = {p.name: p for p in providers}
-                providers = [by_name[n] for n in only if n in by_name]
+            providers = _providers_from_env(only)
         self.providers = providers
         if not self.providers:
             raise RuntimeError("No LLM provider configured: fill keys and models in .env")
@@ -91,8 +91,8 @@ class LLM:
     def chat(self, messages: list[dict], tools: list[dict] | None = None, temperature: float = 0.3,
              tool_choice: str = "auto") -> LLMReply:
         """tool_choice="required" forces a tool call (used for the identity phase).
-        If EVERY provider is rate-limited (observed under parallel test load), wait briefly
-        and retry rather than failing the call: a 3-5 s pause beats a dropped call."""
+        If EVERY provider failed transiently (rate limit, overload 5xx, timeout), wait briefly
+        and retry rather than failing the call: a 3-6 s pause beats a dropped call."""
         failovers: list[str] = []
         for attempt in range(MAX_RATE_LIMIT_RETRIES + 1):
             try:
@@ -154,7 +154,9 @@ class LLM:
             return LLMReply(msg, p.name, p.model, round(time.time() - t0, 2),
                             getattr(u, "prompt_tokens", 0) or 0, getattr(u, "completion_tokens", 0) or 0,
                             list(failovers))
-        if all("rate limited" in f for f in failovers[start_len:]):
+        # Transient failures only (rate limits, overload 5xx, timeouts): wait and retry. Observed 10 Dec 20:40:
+        # Gemini returned 503 "high demand" twice in a row and the call fell to the outage line.
+        if all(re.search(r"rate limited|HTTP 5\d\d|Timeout|Connection", f) for f in failovers[start_len:]):
             raise AllRateLimited()
         raise RuntimeError("All LLM providers failed: " + "; ".join(failovers))
 

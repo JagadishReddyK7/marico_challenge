@@ -209,3 +209,61 @@ Same 9 scenarios (CS01, 03, 04, 05, 07, 13, 17, T1, H2), one run each, with a si
   2. If every provider fails, code speaks a fixed line in the retailer's language. If the order is confirmed: "thank you, your order is confirmed" (true, code confirmed it). Otherwise: apologise, book a callback (logged), and say we will call back.
 - **Why:** On free tiers, an outage during the demo is likely, not hypothetical. The order is already safe in code, and the line must not go dead or say something false.
 - **Provider order** is now Gemini → Groq → Cerebras while Cerebras returns 402. **Known weakness:** Free-tier capacity is the largest demo risk. Groq's 8K tokens/min is below our 4–15K-token requests, so Groq is a backup for short turns only.
+
+### D26. A quantity nobody said never enters the order
+- **Observed (final suite, 10 Dec evening):**
+  - CS11: "Parachute 500 ml last time se thoda zyada bhej dena" (a bit more than last time). The model wrote 7, then asked "is 7 okay?".
+  - CS18: a garbled "Parachute 500 ml ke ... [noise] ... piece bhej do". The model wrote 12 from the brief.
+  - CS18 rerun, after the first version of this fix: the agent had proposed 7, the garbled reply lost the number, and 7 was written.
+  - The retailers corrected all three later, but a guessed number sat in the order meanwhile. Only the read-back stood between it and a wrong delivery.
+- **Decision:** `set_item` refuses (QUANTITY_NOT_HEARD) unless the number is grounded in one of these:
+  1. The retailer's last two turns contain it in digits, or contain any number in words. Code cannot check words digit-for-digit, so it trusts them.
+  2. The agent's last turn proposed that number for that product and the retailer agreed (haan / ok / sare / pampandi …), without naming a unit whose number was lost ("… piece bhej do").
+  3. The line already has that quantity.
+
+  Relative changes computed by code (D24) skip this check.
+- **Why code:** The prompt already said "never guess"; the model guessed anyway, three times in one evening. Checking that a number was said is a cheap, exact check on the transcript.
+- **Rejected:** Asking another model "did the retailer say this number?" is slower, and it is a second model guessing.
+- **Known weakness:** A number in words the list doesn't know (e.g. "chhiyasi") is refused, so the agent asks again; that costs one turn, not a wrong order. Any number word unlocks any quantity, so "ek minute, das bhej do" is not verified digit-for-digit.
+- **Bug found by the new test:** `_offered_sku` resolved "Saffola Oats 1 kg" to the 500 g pack, because same-name products tied. Now the longest match at a position wins.
+
+### D27. The planned cross-sell is offered once before the first read-back
+- **Observed (final suite CS14):** The retailer took one item and declined two reorders, and the model went straight to the read-back. The planned cross-sell (Livon Serum 50 ml) was never offered, although the brief named it.
+- **Decision:** The first `read_back_order` is refused once (CROSS_SELL_FIRST) with the product, the trial quantity and the talking point, when all of these hold:
+  - the order has items;
+  - a cross-sell is planned and not already in the order;
+  - the retailer hasn't refused that brand (D23);
+  - the product hasn't been named yet;
+  - the retailer did not just say "that's all".
+
+  It fires once per call, so it can never loop, and the code's own fallback read-back is never refused.
+- **Why:** The cross-sell is a business goal from the brief, and one sentence is not pushy. Without this, whether it happens depends on the model's mood.
+- **Rejected:** Pitching from code with a fixed sentence. The model words it better in context, and the code only decides *whether* the pitch has happened.
+- **Known weakness:** "That's all" skips the pitch entirely. I chose respecting the retailer's close over one more pitch.
+
+### D28. A size answer keeps the product line the agent asked about; two outage-path fixes
+- **Observed (final-suite CS12 rerun):** The agent asked "Parachute Coconut Oil: 200 ml or 100 ml?" and the retailer said "200 ml wali". The model wrote **Parachute Advansed Jasmine** 200 ml, which nobody had named. Coconut Oil 200 ml (P002) exists.
+- **Decision:** `set_item` refuses (CHECK_VARIANT) when all of these hold:
+  - the agent's last turns were about one product line, and the model picks a different line of the same brand;
+  - the asked-about line exists in that size;
+  - the retailer's last two turns contain no word that only the chosen line has ("jasmine", "advansed", "masala").
+
+  The refusal names the matching SKU.
+- **Known weakness:** A variant named in native script ("जैस्मिन") is refused once, so the agent asks. That costs one question, not a wrong product.
+- **Outage fix 1:** If the model fetched a read-back and then every provider failed, the retailer heard "technical problem, I'll call you back. Your order: … Shall I confirm?". That contradicts itself, and it booked a needless callback. Now code speaks only the read-back and the question, so the call can still finish.
+- **Outage fix 2:** After code had confirmed the order, a later read-back appended "Shall I confirm?" to the thank-you. Code now never appends a read-back once the order is confirmed.
+
+### D29. Fixes from the last full run (10 Dec, 20:40–21:05)
+- **My own D24 code mis-read a sentence (CS08).** "Humein 10 pieces chahiye, aur 5% extra discount" was taken as "10 MORE" (7 + 10 = 17), because `relative_change` took any number anywhere in the sentence. The model corrected it on the next turn, but the arithmetic was code's. Now:
+  - the number must stand within two words of the more/less word ("1 takkuva", "two more", "teen piece kam");
+  - percentages are never quantities.
+- **Demand lost when the order came with the identity answer (CS03).** "Haan ji, Om General Store. Humein 8 Aloe Vera 200 ml chahiye": the identity was confirmed in round 0, the forced-tool rule (D22) only looked at round 0, and the model only *talked* about the stock-out. So the unmet demand for the out-of-stock item was never recorded. The rule now applies at the first round that has the full tool set.
+- **One outage callback per call (CS04):** Four outage turns had booked four callbacks.
+- Each fix has a regression test, using the sentence as it occurred.
+
+### D25 update (10 Dec evening)
+- Cerebras's free tier has ended (402 on every call). Mistral returns 402 `billing_no_api_budget_configured`, because its free plan now needs pay-as-you-go enabled before the API works. Both are out, since I spend nothing.
+- Gemini's free tier allows **500 requests per day per project per model**. The final suite plus my test calls used all of it by 19:50, and Groq alone can't carry a call (8K tokens/min). The order is now Gemini → a second Gemini project (`GEMINI2_*`, its own quota) → Groq. Provider names starting with "gemini" get the same handling (thought signatures kept).
+- **Overload retry (20:40):** Gemini returned 503 "high demand" twice in a row and the call fell to the outage line. Every Gemini key uses the same model, so failing over between them doesn't help. When every provider fails *transiently* (rate limit, 5xx, timeout), the client now waits 3 s, then 6 s, and retries. Account errors (401/402/403) and oversized requests are not retried.
+- **Eval simulator:** The simulated retailer runs on three Groq models (gpt-oss-120b, gpt-oss-20b, Qwen), each with its own free quota. One model alone hit Groq's 8K-tokens/min limit and stopped every scenario at 20:30. The eval can name providers outside the live failover chain.
+- **Lesson for production:** Free-tier quotas are not a capacity plan. The pilot needs a paid tier with a committed quota (see ARCHITECTURE).

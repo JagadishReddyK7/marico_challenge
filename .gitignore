@@ -8,3 +8,16 @@ outputs/
 *.log
 ~$*.xlsx
 ~$*.docx
+
+# Challenge brief: Marico's document, not published with the code
+Marico_Candidate_Challenge*.docx
+
+# Office lock files
+~$*
+
+# Demo video lives on Drive, not in git
+*.mp4
+
+# Internal working files, not part of the submission
+PLAN.md
+CLAUDE.md

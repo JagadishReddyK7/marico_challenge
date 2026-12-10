@@ -107,9 +107,10 @@ def test_language_is_sticky_and_switches_only_on_evidence(text, current, expecte
 def _call_with_order(store, replies):
     c = Call(store, "R013", llm=FakeLLM(replies))
     c.identity_verified = True
-    c.transcript += [TurnLog("retailer", "Hello?"), TurnLog("retailer", "avunu andi")]
+    c.transcript += [TurnLog("retailer", "Hello?"), TurnLog("retailer", "avunu andi, Saffola Gold 12, Set Wet 8 pampandi")]
     c.tool_set_item(quantity=12, unit="piece", sku="P007")
     c.tool_set_item(quantity=8, unit="piece", sku="P014")
+    c._cross_sell_nudged = True     # read-back mechanics only; the D27 cross-sell nudge has its own tests
     return c
 
 
@@ -461,6 +462,7 @@ def test_no_stock_is_not_a_refusal(store):
 
 def test_tool_argument_aliases_accepted(store):
     c = _call_with_order(store, [])
+    c.transcript.append(TurnLog("retailer", "Livon 9 pampandi"))
     r = c._run_tool("set_item", {"item": "Livon Serum 50 ml", "quantity": 9}, set())
     assert r["ok"] and c.order.lines["P013"] == 9
 
@@ -554,3 +556,158 @@ def test_all_providers_down_mid_call_books_callback(store):
     c.llm = DownLLM()
     turn = c.respond("Livon 10 pampandi")
     assert c.outcomes["callbacks"] and "కాల్ చేస్తాను" in turn.text
+
+
+# D26: a quantity nobody said never enters the order (final suite CS11, CS18).
+@pytest.mark.parametrize("said", ["Parachute 500 ml last time se thoda zyada bhej dena.",
+                                  "Parachute 500 ml ke ... [noise] ... piece bhej do"])
+def test_unheard_quantity_is_rejected(store, said):
+    c = _call_with_order(store, [])
+    c.transcript += [TurnLog("agent", "Saffola Oats 1 kg pichli baar 7 liye the, is baar 6 rakh loon?"),
+                     TurnLog("retailer", said)]
+    r = c.tool_set_item(quantity=7, sku="P001")
+    assert r["code"] == "QUANTITY_NOT_HEARD" and "P001" not in c.order.lines
+
+
+def test_heard_quantities_are_accepted(store):
+    c = _call_with_order(store, [])
+    c.transcript += [TurnLog("agent", "Parachute kitne bhejun?"), TurnLog("retailer", "Nahi, 7 nahi. 9 bhej do.")]
+    assert c.tool_set_item(quantity=9, sku="P001")["ok"]
+    c.transcript += [TurnLog("agent", "Parachute Coconut Oil 500 ml ke 9 ho gaye. Saffola Oats 1 kg is baar 6 bhejun?"),
+                     TurnLog("retailer", "haan theek hai")]
+    assert c._offered_sku() == "P010"                        # pack size disambiguates same-name products
+    assert c.tool_set_item(quantity=6, sku="P010")["ok"]     # answering the agent's own proposal
+    c.transcript.append(TurnLog("retailer", "పది పంపండి"))       # a number in words: trusted
+    assert c.tool_set_item(quantity=10, sku="P001")["ok"]
+
+
+def test_proposal_for_another_product_does_not_ground_a_quantity(store):
+    c = _call_with_order(store, [])
+    c.transcript += [TurnLog("agent", "Saffola Oats 1 kg is baar 6 bhejun?"), TurnLog("retailer", "haan, aur Parachute bhi")]
+    assert c.tool_set_item(quantity=6, sku="P001")["code"] == "QUANTITY_NOT_HEARD"
+
+
+# D27: the planned cross-sell is offered once before the first read-back (final suite CS14).
+def _fresh_order(store, rid="R003"):
+    c = Call(store, rid, llm=FakeLLM([]))
+    c.identity_verified = True
+    c.transcript += [TurnLog("agent", "Parachute Coconut Oil 500 ml is baar 7 bhejun?"), TurnLog("retailer", "Haan ji, 8 bhej do.")]
+    assert c.tool_set_item(quantity=8, sku="P001")["ok"]
+    return c
+
+
+def test_read_back_waits_for_one_cross_sell_pitch(store):
+    c = _fresh_order(store)
+    assert c.brief.cross_sell is not None
+    assert c.tool_read_back_order()["code"] == "CROSS_SELL_FIRST"
+    assert c.tool_read_back_order()["ok"]           # only once: never a loop
+
+
+def test_no_cross_sell_nudge_after_pitch_or_thats_all(store):
+    c = _fresh_order(store)
+    label = store.products[c.brief.cross_sell.sku]
+    c.transcript += [TurnLog("agent", f"{label.name} {label.pack_size} try karenge?"), TurnLog("retailer", "nahi, abhi nahi")]
+    assert c.tool_read_back_order()["ok"]
+    c2 = _fresh_order(store)
+    c2.transcript.append(TurnLog("retailer", "bas itna hi"))
+    assert c2.tool_read_back_order()["ok"]
+
+
+def test_garbled_answer_to_a_proposal_does_not_take_the_proposal(store):
+    """CS18 rerun: the agent proposed 7, the reply lost its number; 7 was written."""
+    c = _call_with_order(store, [])
+    c.transcript += [TurnLog("agent", "Parachute Coconut Oil 500 ml pichli baar 6 liye the, is baar 7 bhej dein kya?"),
+                     TurnLog("retailer", "Parachute 500 ml ke ... [noise] ... piece bhej do")]
+    assert c.tool_set_item(quantity=7, sku="P001")["code"] == "QUANTITY_NOT_HEARD"
+    c.transcript += [TurnLog("agent", "Maaf kijiye, Parachute 500 ml ke 7 bhejun?"), TurnLog("retailer", "haan ji bhej do")]
+    assert c.tool_set_item(quantity=7, sku="P001")["ok"]
+
+
+class _ReadBackThenDown:
+    """The model fetches the read-back, then every provider fails before it can speak (CS12 rerun)."""
+    def __init__(self):
+        self.calls = 0
+
+    def chat(self, messages, tools=None, temperature=0.3, tool_choice="auto"):
+        self.calls += 1
+        if self.calls == 1:
+            return LLMReply({"role": "assistant", "content": "", "tool_calls": [
+                {"id": "t1", "type": "function", "function": {"name": "read_back_order", "arguments": "{}"}}]},
+                "fake", "fake", 0.0, 0, 0, [])
+        raise RuntimeError("All LLM providers failed: fake")
+
+
+def test_outage_after_read_back_speaks_only_the_read_back(store):
+    c = _call_with_order(store, [])
+    c.llm = _ReadBackThenDown()
+    turn = c.respond("bas itna hi")
+    assert "Saffola Gold 5 litre x 12" in turn.text and "కాల్ చేస్తాను" not in turn.text
+    assert not c.outcomes.get("callbacks")
+
+
+def test_confirmed_order_is_never_followed_by_confirm_question(store):
+    c = _call_with_order(store, [])
+    _heard_read_back(c)
+    c.respond("కన్ఫర్మ్ చేయండి.")
+    assert c.order.status == "confirmed"
+    c._read_back_this_turn = True        # the model fetched a read-back after confirming
+    assert c._ensure_read_back_spoken("ధన్యవాదాలు అండి.") == "ధన్యవాదాలు అండి."
+
+
+# D28: the asked-about product line wins when the retailer gives only a size (final-suite CS12 rerun).
+def test_size_answer_keeps_the_product_line_the_agent_asked_about(store):
+    c = _call_with_order(store, [])
+    c.transcript += [TurnLog("retailer", "Parachute ki chhoti bottle 10 bhej do."),
+                     TurnLog("agent", "जी, Parachute Coconut Oil में 200 ml चाहिए या 100 ml वाली छोटी पैक?"),
+                     TurnLog("retailer", "200 ml wali.")]
+    r = c.tool_set_item(quantity=10, product_query="Parachute Advansed Jasmine 200 ml")
+    assert r["code"] == "CHECK_VARIANT" and "P002" in r["message"]
+    assert c.tool_set_item(quantity=10, sku="P002")["ok"]
+
+
+def test_variant_named_by_retailer_is_allowed(store):
+    c = _call_with_order(store, [])
+    c.transcript += [TurnLog("agent", "Parachute Coconut Oil 500 ml is baar 7 bhejun?"),
+                     TurnLog("retailer", "Nahi, Jasmine wala 200 ml 10 bhej do")]
+    assert c.tool_set_item(quantity=10, sku="P004")["ok"]
+
+
+class _RecordingLLM:
+    """Scripted replies; remembers the tool_choice of every request."""
+    def __init__(self, replies):
+        self.replies, self.choices = list(replies), []
+
+    def chat(self, messages, tools=None, temperature=0.3, tool_choice="auto"):
+        self.choices.append(tool_choice)
+        msg = self.replies.pop(0) if self.replies else {"role": "assistant", "content": "ok"}
+        return LLMReply(msg, "fake", "fake", 0.0, 0, 0, [])
+
+
+def test_order_in_the_identity_answer_still_forces_a_tool(store):
+    """Final suite CS03: identity and '8 pieces Aloe Vera' in one breath; the demand was never recorded."""
+    idc = {"role": "assistant", "content": "", "tool_calls": [{"id": "i1", "type": "function", "function": {
+        "name": "confirm_identity", "arguments": '{"status": "confirmed"}'}}]}
+    llm = _RecordingLLM([idc, {"role": "assistant", "content": "Aloe Vera stock mein nahi hai."}])
+    c = Call(store, "R019", llm=llm)
+    c.transcript.append(TurnLog("retailer", "Hello?"))
+    c.transcript.append(TurnLog("agent", "Namaste ji, kya main Om General Store se baat kar raha hoon?"))
+    c.respond("Haan ji, Om General Store. Humein 8 pieces Parachute Aloe Vera 200 ml chahiye.")
+    assert c.identity_verified and "required" in llm.choices[1:]
+
+
+def test_repeated_outages_book_one_callback(store):
+    c = _call_with_order(store, [])
+    c.llm = DownLLM()
+    c.respond("Livon 10 pampandi")
+    c.respond("sare, malli cheyandi")
+    assert len(c.outcomes["callbacks"]) == 1
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("Nahi, humein 10 pieces chahiye, aur 5% extra discount mil sakta hai?", None),   # final suite CS08
+    ("1 తక్కువ పంపండి", -1), ("ఒకటి తక్కువ", -1), ("two more please", 2), ("2 aur zyada bhejo", 2),
+    ("teen piece kam karo", -3), ("10 percent extra do", None),
+])
+def test_relative_change_needs_the_number_next_to_more_or_less(text, expected):
+    from marico_agent.agent import relative_change
+    assert relative_change(text) == expected

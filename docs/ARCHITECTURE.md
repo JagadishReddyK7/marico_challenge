@@ -1,4 +1,4 @@
-# Deliverable B: Architecture, and the path to 5 lakh calls a day (draft)
+# Architecture, and the path to 5 lakh retailers
 
 ## 1. Design principle
 
@@ -29,7 +29,7 @@ This is why the model can be swapped (D14): what is measured is the system's beh
              ▼                                  │   ┌──────────── Call (agent.py) ───────────┐ │
                                                 │   │ phase gate: greet → identity → ordering│ │
                                                 │   │ language tracker (sticky, lockable)    │ │
-                                                │   │ LLM (llm.py) ── Cerebras → Gemini → Groq│ │
+                                                │   │ LLM (llm.py) ── Gemini → Gemini#2 → Groq│ │
                                                 │   │ tools ──► business engine:              │ │
                                                 │   │   planner / recommender / catalog /    │ │
                                                 │   │   orders (stock, MOQ, versioned        │ │
@@ -51,11 +51,11 @@ This is why the model can be swapped (D14): what is measured is the system's beh
 5. Code checks the reply: no false claims, a read-back present when confirmation is asked, nothing speakable leaked.
 6. TTS speaks the reply.
 
-**Measured (scenario suite, Cerebras qwen):**
-- Median LLM time per turn: **0.7–1.4 s** (including tool rounds).
+**Measured (scenario suite):**
+- Median LLM time per turn: **0.7–1.4 s** on Cerebras (Qwen), before its free tier ended. **About 4 s** on Gemini 3.5 Flash-Lite, the free model I use now, with slow outliers of 10–18 s when Google is overloaded. That is too slow for a phone call. The production plan is a contracted, low-latency model (see the table below) plus streaming.
 - About **3–6K tokens per request**, roughly **15–75K per call** depending on length.
 
-Voice adds STT and TTS in sequence; that is still to be measured in the live voice test.
+Voice adds STT and TTS in sequence. I have not timed them separately.
 
 **Deliberate prototype simplifications:**
 
@@ -68,25 +68,23 @@ Voice adds STT and TTS in sequence; that is still to be measured in the live voi
 
 The core (business engine, guards, tools, eval suite) carries over unchanged.
 
-## 3. Sizing 5 lakh calls a day
+## 3. Sizing: 5 lakh retailers, with headroom to 5 lakh calls a day
 
-| Quantity | Assumption | Result |
-|---|---|---|
-| Calls/day | target | 500,000 |
-| Calling hours | 10:00–20:00, inside each retailer's preferred window | 10 h |
-| Average arrival rate | 500,000 / 36,000 s | **~14 calls started per second** |
-| Average call length | 6–9 turns at ~15–20 s each (measured turn counts, estimated speaking time) | ~2.5–3 min |
-| Concurrent calls (average) | rate × duration (Little's law) | **~2,500** |
-| Concurrent calls (peak) | windows cluster (10–12, 15–17) → ×2 | **~5,000 channels** |
-| LLM requests | ~2 requests per turn × 8 turns | **~8 million/day**, ~450/s at peak |
-| LLM tokens | ~40K tokens per call (measured middle) | **~20 billion tokens/day** before optimisation |
+Retailers are called about once per reorder cycle. The average cycle in the data is **17.8 days**.
 
-**The token line is the cost driver.**
-- Every ₹1 per million tokens of blended price costs about ₹20,000 a day. The price must be negotiated; I have not assumed one.
-- Each request repeats the same system prompt and pre-call brief, so **prompt (prefix) caching** removes most of the input cost.
-- A smaller fine-tuned model removes most of the rest.
+| Quantity | Assumption | 5 lakh retailers | Headroom: 5 lakh calls/day |
+|---|---|---|---|
+| Calls per day | retailers ÷ 17.8-day cycle | **~28,000** | 500,000 |
+| New calls per second | 10-hour calling day (36,000 s) | ~0.8 | ~14 |
+| Live calls, average | rate × ~3 min a call (Little's law) | ~140 | ~2,500 |
+| Live calls, peak | busy windows (10–12, 15–17) ≈ 2–3× | **~300–400** | ~5,000 |
+| LLM tokens per day | ~30K tokens a call (median of my scenario runs) | **~0.8 billion** | ~15 billion |
 
-The goal is to bring the cost per call well below the margin on one incremental order line.
+- **Why plan for headroom:** Calls can grow faster than retailers: more brands per call, collections, or launches.
+- **Main running cost: LLM tokens.** Every ₹1 per million tokens of blended price is about ₹800 a day at 28,000 calls. The price is negotiated, so I have not assumed one.
+- **Cutting it:**
+  - Every request repeats the same system prompt and pre-call brief, so **prompt (prefix) caching** removes most input cost.
+  - A smaller model fine-tuned on real call transcripts removes most of the rest. The safeguards stay in code either way.
 
 ## 4. Production architecture
 
@@ -99,7 +97,7 @@ The goal is to bring the cost per call well below the margin on one incremental 
                                               language × region × calling window
                                                                      │
  Telephony (SIP trunk via Indian CPaaS) ◄──► Media gateway ◄──► Call workers (stateless, k8s, autoscaled)
-   ~5,000 concurrent channels                 streaming STT / TTS        │ session state: Redis
+   ~400 channels (5,000 headroom)               streaming STT / TTS        │ session state: Redis
                                               (Sarvam or self-hosted)    │
                                                                          ├─► LLM gateway: provider pool, per-tenant
                                                                          │   rate budgets, prefix caching, failover
@@ -144,9 +142,9 @@ The goal is to bring the cost per call well below the margin on one incremental 
 
 | Phase | Scope | Exit criteria |
 |---|---|---|
-| 0. Pilot | 1 distributor, Hindi, about 1K calls/day, with a human listening on 10% | Wrong-order rate ≤ human baseline; opt-out < 2%; conversion ≥ 80% of human reps |
-| 1. Languages | Add Telugu, Tamil, Marathi, Gujarati; 10 distributors; ~25K calls/day | Same, per language; STT accuracy reviewed per language |
-| 2. Region | All 10 languages; ~1 lakh/day; streaming voice live | p95 turn latency < 2 s; outbox lag < 1 min |
-| 3. National | 5 lakh/day; fine-tuned model; human reps move to escalations and key accounts | Cost per call and incremental revenue per call meet the business case (Deliverable D) |
+| 1. Pilot | 1 distributor, Hindi, ~2,000 retailers (~110 calls/day), a rep listening to 1 in 10 calls | Wrong-order rate ≤ human baseline; opt-out < 2%; conversion ≥ 80% of human reps |
+| 2. Languages | Add Tamil, Gujarati, Marathi, Telugu (next largest in the data); ~50,000 retailers (~2,800 calls/day) | Same, per language; STT accuracy reviewed per language |
+| 3. Regions | All 10 languages; ~1.5 lakh retailers (~8,400 calls/day); streaming voice live | p95 turn latency < 2 s; outbox lag < 1 min |
+| 4. National | 5 lakh retailers (~28,000 calls/day); fine-tuned model; reps move to escalations and key accounts | Cost per call below the margin on the extra order lines it brings |
 
 Human reps are not removed. They handle the escalations the agent logs: complaints, people asking for a human, discount requests and large orders.

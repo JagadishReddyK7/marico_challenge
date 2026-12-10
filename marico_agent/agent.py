@@ -191,6 +191,31 @@ def has_quantity(text: str) -> bool:
     return bool(re.search(r"\d", t) or _QTY_WORDS.search(t))
 
 
+# Spoken cardinal numbers (no "more/less" words). Used only to decide whether the retailer said SOME number
+# in words, which code cannot check digit-for-digit (D26). Missing a word costs one repeat question, not an order.
+_CARDINAL = re.compile(
+    r"\b(one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|"
+    r"seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|hundred|dozen|half|ek|teen|char|chaar|paanch|panch|"
+    r"chhe|chhah|saat|aath|nau|das|gyarah|barah|terah|chaudah|pandrah|solah|satrah|atharah|unnis|bees|pachchis|"
+    r"tees|chalis|pachas|sau|okati|rendu|moodu|mudu|nalugu|aidu|aaru|edu|enimidi|tommidi|padi|padakondu|"
+    r"pannendu|padihenu|iravai|muppai|nalabhai|yabhai|vanda)\b|"
+    r"एक|दो|तीन|चार|पांच|पाँच|छह|छः|सात|आठ|नौ|दस|ग्यारह|बारह|तेरह|चौदह|पंद्रह|पन्द्रह|सोलह|बीस|पच्चीस|तीस|"
+    r"चालीस|पचास|सौ|दर्जन|ఒకటి|ఒక్క|రెండు|మూడు|నాలుగు|ఐదు|ఆరు|ఏడు|ఎనిమిది|తొమ్మిది|పది|పదకొండు|"
+    r"పన్నెండు|పదిహేను|ఇరవై|ముప్పై|నలభై|యాభై|వంద|డజన్", re.I)
+
+
+# Agreement to a proposed number, and a unit word whose number was lost ("... [noise] ... piece bhej do").
+_AGREE = re.compile(r"\b(haan|han|ha|haa|ji haan|ok|okay|theek|thik|sahi|yes|yeah|avunu|sare|sari|bhej do|bhejo|"
+                    r"pampandi|pampu|chalega|done|alage|alaage)\b|हाँ|हां|ठीक|सही|भेज दो|भेजो|అలాగే|సరే|అవును|ఓకే|పంపండి|పంపు", re.I)
+_UNIT_WORD = re.compile(r"\b(piece|pieces|pcs|peti|box|boxes|dabba|packet|packets|bottle|bottles|carton|case)\b|"
+                        r"पीस|पेटी|डिब्बा|पैकेट|బాక్స్|పీస్|పీసులు|ముక్కలు|ప్యాకెట్", re.I)
+
+
+def spoken_numbers(text: str) -> set[int]:
+    """Digit quantities in an utterance, with pack sizes, prices and times removed ("Parachute 500 ml 9" -> {9})."""
+    return {int(n) for n in re.findall(r"\d+", _SIZE_OR_PRICE.sub(" ", text or ""))}
+
+
 _DECREASE = re.compile(r"\b(less|kam|takkuva|minus|reduce|ghata|ghatao)\b|कम|घटा|తక్కువ|తగ్గించ", re.I)
 
 # Relative changes to a PROPOSED quantity, resolved by code (D24). Observed twice in the candidate's voice
@@ -203,17 +228,23 @@ _INCREASE = re.compile(r"\b(more|extra|zyada|jyada|ekkuva)\b|ज़्याद�
 
 
 def relative_change(text: str) -> int | None:
-    """'1 takkuva' -> -1, 'two more' -> +2, 'ఒకటి తక్కువ' -> -1. None if not a relative change."""
-    t = _SIZE_OR_PRICE.sub(" ", text or "")
+    """'1 takkuva' -> -1, 'two more' -> +2, 'ఒకటి తక్కువ' -> -1. None if not a relative change.
+    The number must stand within two words of the more/less word (final suite CS08: "10 pieces chahiye,
+    aur 5% extra discount" was read as 10 MORE). Percentages are never quantities."""
+    t = re.sub(r"\d+(\.\d+)?\s*(%|percent|pratishat)", " ", _SIZE_OR_PRICE.sub(" ", text or ""), flags=re.I)
     down, up = bool(_DECREASE.search(t)), bool(_INCREASE.search(t))
     if down == up:
         return None
-    m = re.search(r"\d+", t)
-    n = int(m.group()) if m else next((v for w, v in _NUM_WORDS.items()
-                                        if re.search(rf"(?<!\w){re.escape(w)}(?!\w)", t, re.I)), None)
-    if not n:
-        return None
-    return -n if down else n
+    words = [w for w in re.split(r"[\s,.!?।;:]+", t) if w]
+    direction = _DECREASE if down else _INCREASE
+    for i, w in enumerate(words):
+        if not direction.search(w):
+            continue
+        for x in words[max(0, i - 2): i] + words[i + 1: i + 3]:
+            n = int(x) if x.isdigit() else _NUM_WORDS.get(x.lower())
+            if n:
+                return -n if down else n
+    return None
 
 
 # A refusal of the item just offered (D23). "ledu/లేదు" is NOT here: "stock ledu" means they NEED it.
@@ -368,6 +399,7 @@ class Call:
         self.ended_by = None
         self._ask_confirm_after_read_back = False
         self._read_back_this_turn = False
+        self._cross_sell_nudged = False     # D27: one reminder per call, never a loop
         self._turn_tools: list = []
         self.declined: dict[str, str] = {}   # sku -> label: refused this call, never offered again (D23)
         self.language_locked = False   # set by an explicit "talk in X" request (see respond)
@@ -526,6 +558,15 @@ STATE: retailer speaking={LANG_NAMES.get(self.retailer_language, 'English')}; id
             return {"ok": False, "code": "DIRECTION_MISMATCH",
                     "message": f"The retailer asked for {abs(delta)} LESS. Set the FINAL quantity: "
                                f"{ref} - {abs(delta)} = {ref - abs(delta)}."}
+        if not relative_ok and said and (w := self._unheard_variant(s)):
+            return w
+        if not relative_ok and said and not self._quantity_heard(s, quantity, mode):
+            # Observed in the final suite (CS11, CS18): "thoda zyada bhej dena" -> 7 written; a garbled
+            # "Parachute ... [noise] ... piece" -> 12 written. A number nobody said must never enter an order.
+            return {"ok": False, "code": "QUANTITY_NOT_HEARD",
+                    "message": f"The retailer has not said {quantity:g} for this product. Do not guess and do not "
+                               "use last time's quantity. Ask how many they want, or propose one number as a "
+                               "question, and set it only after they answer."}
         q = to_selling_units(self.store.products[s], quantity, unit)
         if not q.ok:
             return {"ok": False, "code": q.code, "message": q.message, "sku": s}
@@ -545,6 +586,15 @@ STATE: retailer speaking={LANG_NAMES.get(self.retailer_language, 'English')}; id
     def tool_read_back_order(self) -> dict:
         if (g := self._guard_identity()):
             return g
+        if self._should_pitch_first():
+            # Observed in the final suite (CS14): the retailer took one item, declined two reorders, and the
+            # model went straight to the read-back; the planned cross-sell was never offered.
+            self._cross_sell_nudged = True
+            cs = self.brief.cross_sell
+            return {"ok": False, "code": "CROSS_SELL_FIRST",
+                    "message": f"Before the read-back, offer the planned cross-sell ONCE in one short sentence: "
+                               f"{cs.label}, trial {cs.trial_qty} pieces. {cs.talking_point}. Ask if they want it. "
+                               "If they say no, read back next turn without pitching again."}
         res = self.order.read_back()
         if not res.ok:
             return res.as_dict()
@@ -566,8 +616,8 @@ STATE: retailer speaking={LANG_NAMES.get(self.retailer_language, 'English')}; id
         # Pending = read_back_order was called THIS turn for the current version. (Bug fixed 02:45: the old
         # condition skipped a repeated read-back of an unchanged order, so the turn did not count as a
         # read-back, D19 invalidated the earlier one, and "confirm" could never be honoured.)
-        if not (self._read_back_this_turn and o.read_back_version == o.version and o.lines):
-            return text
+        if not (self._read_back_this_turn and o.read_back_version == o.version and o.lines) or o.status != "draft":
+            return text     # nothing pending, or already confirmed: never ask to confirm a placed order
         low = text.lower()
         P = self.store.products
         complete = all(P[s].brand.lower() in low and re.search(rf"(?<!\d){q}(?!\d)", text) for s, q in o.lines.items())
@@ -619,17 +669,29 @@ STATE: retailer speaking={LANG_NAMES.get(self.retailer_language, 'English')}; id
         self.outcomes["do_not_call"] = {"reason": reason, "t": datetime.now().isoformat(timespec="seconds")}
         return {"ok": True, "instruction": "Apologise briefly and end_call(do_not_call)."}
 
+    def _should_pitch_first(self) -> bool:
+        """D27: one nudge, only with items already in the order, a pitch allowed (not refused), the product
+        not yet named, and the retailer not having just said that's all (D22 overrides: then read back)."""
+        cs = self.brief.cross_sell
+        said = next((t.text for t in reversed(self.transcript) if t.role == "retailer"), "")
+        return bool(cs and not self._cross_sell_nudged and self.order.lines and cs.sku not in self.order.lines
+                    and self._cross_sell_allowed() and not self._cross_sell_pitched()
+                    and not _THATS_ALL.search(said))
+
+    def _cross_sell_pitched(self) -> bool:
+        # Match name AND pack size: "Livon Serum 100 ml" (out of stock talk) is not a pitch of the 50 ml.
+        p = self.store.products[self.brief.cross_sell.sku]
+        name, pack = p.name.lower(), p.pack_size.lower().replace(" ", "")
+        return any(name in t.text.lower() and pack in t.text.lower().replace(" ", "")
+                   for t in self.transcript if t.role == "agent")
+
     def cross_sell_result(self) -> str:
         """Computed by code, not reported by the model (it once claimed 'accepted' for an
         item the retailer volunteered). Pitched = the agent named the product."""
         cs = self.brief.cross_sell
         if cs is None:
             return "none_planned"
-        # Match name AND pack size: "Livon Serum 100 ml" (out of stock talk) is not a pitch of the 50 ml.
-        p = self.store.products[cs.sku]
-        name, pack = p.name.lower(), p.pack_size.lower().replace(" ", "")
-        pitched = any(name in t.text.lower() and pack in t.text.lower().replace(" ", "")
-                      for t in self.transcript if t.role == "agent")
+        pitched = self._cross_sell_pitched()
         if cs.sku in self.order.lines and self.order.status == "confirmed":
             return "accepted" if pitched else "ordered_unprompted"
         return "declined" if pitched else "not_offered"
@@ -783,15 +845,16 @@ STATE: retailer speaking={LANG_NAMES.get(self.retailer_language, 'English')}; id
         Brands stay in Latin script (D16), so labels match literally. Longest label wins at a position."""
         agent_turns = [t.text for t in self.transcript if t.role == "agent"][-2:]
         text = " ".join(agent_turns).lower()
-        best, best_pos = None, -1
+        # Longest match wins at a position: "Saffola Oats 1 kg" must beat "Saffola Oats" (the 500 g pack shares the name).
+        best, best_key = None, (-1, 0)
         for p in self.store.products.values():
             for needle in (f"{p.name} {p.pack_size}".lower(), p.name.lower()):
                 pos = text.rfind(needle)
-                if pos > best_pos or (pos == best_pos and pos >= 0 and best and len(p.name) > len(self.store.products[best].name)):
-                    best, best_pos = p.sku, pos
                 if pos >= 0:
+                    if (pos, len(needle)) > best_key:
+                        best, best_key = p.sku, (pos, len(needle))
                     break
-        return best if best_pos >= 0 else None
+        return best
 
     def _note_refusal(self, retailer_text: str):
         if self.identity_verified and _REFUSAL.search(retailer_text) and not has_quantity(retailer_text) \
@@ -813,6 +876,45 @@ STATE: retailer speaking={LANG_NAMES.get(self.retailer_language, 'English')}; id
             return False
         declined_brands = {self.store.products[s].brand for s in self.declined}
         return cs.sku not in self.declined and self.store.products[cs.sku].brand not in declined_brands
+
+    def _unheard_variant(self, sku: str) -> dict | None:
+        """D28. Observed (final-suite CS12 rerun): agent "Parachute Coconut Oil: 200 ml or 100 ml?" -> "200 ml
+        wali" -> the model wrote Parachute Advansed JASMINE 200 ml, a product nobody named. If the agent was
+        asking about one product line and the model picks another line of the same brand, the retailer must
+        have said a word that only that line has; else the asked-about line in that size is the answer."""
+        P = self.store.products
+        off = self._offered_sku()
+        if not off or off == sku or P[off].brand != P[sku].brand or P[off].name == P[sku].name:
+            return None
+        sib = next((k for k, p in P.items() if p.name == P[off].name and p.pack_size == P[sku].pack_size), None)
+        if not sib:
+            return None
+        said = " ".join([t.text for t in self.transcript if t.role == "retailer"][-2:]).lower()
+        own_words = [w for w in P[sku].name.lower().split() if w not in P[off].name.lower().split()]
+        if any(w in said for w in own_words):
+            return None
+        return {"ok": False, "code": "CHECK_VARIANT",
+                "message": f"You were asking about {P[off].name} and the retailer gave only the size. "
+                           f"{sib} {P[sib].name} {P[sib].pack_size} matches that; nobody mentioned {P[sku].name}. "
+                           f"Use {sib}, or ask which one if unsure."}
+
+    def _quantity_heard(self, sku: str, quantity: float, mode: str) -> bool:
+        """D26: a quantity may enter the order only if someone actually said it. Accepted when the retailer's
+        last two turns contain that number in digits, or any number in words (code cannot check words
+        digit-for-digit, so it trusts them); or when the agent's last turn proposed that number for this
+        product and the retailer agreed to it. Re-setting an unchanged line is always fine."""
+        if mode == "set" and self.order.lines.get(sku) == quantity:
+            return True
+        retailer = " ".join([t.text for t in self.transcript if t.role == "retailer"][-2:])
+        if quantity in spoken_numbers(retailer) or _CARDINAL.search(_SIZE_OR_PRICE.sub(" ", retailer)):
+            return True
+        # The agent's own proposal counts only if the retailer AGREED to it, and not when they named a unit
+        # whose number was lost (CS18 rerun: "7 bhej dein?" -> "Parachute ... [noise] ... piece bhej do" -> 7).
+        agent_last = next((t.text for t in reversed(self.transcript) if t.role == "agent"), "")
+        said = next((t.text for t in reversed(self.transcript) if t.role == "retailer"), "")
+        lost_number = bool(_UNIT_WORD.search(said)) and not has_quantity(said)
+        return (self._offered_sku() == sku and quantity in spoken_numbers(agent_last)
+                and bool(_AGREE.search(said)) and not lost_number)
 
     def _proposed_quantity(self) -> tuple[str, int] | None:
         """(sku, qty) if the agent's last sentence proposed a quantity for exactly one product.
@@ -929,6 +1031,7 @@ STATE: retailer speaking={LANG_NAMES.get(self.retailer_language, 'English')}; id
                 or self._offers_declined(candidate):
             if o.lines:
                 if not self._read_back_this_turn:
+                    self._cross_sell_nudged = True     # the code's own read-back is never refused (D27)
                     res = self._run_tool("read_back_order", {}, seen)
                     tools_used.append({"tool": "read_back_order", "args": {"decided_by": "code"}, "result": res})
                 return ""
@@ -940,7 +1043,13 @@ STATE: retailer speaking={LANG_NAMES.get(self.retailer_language, 'English')}; id
         If the order is confirmed, say so (true: code confirmed it). Otherwise apologise, book a callback."""
         if self.order.status == "confirmed":
             return self._lang_phrase(CONFIRMED_THANKS)
-        if not self.ended and self.identity_verified is not False:
+        o = self.order
+        if self._read_back_this_turn and o.lines and o.read_back_version == o.version:
+            # A read-back was already fetched this turn: say only that (code builds it), not "we'll call you
+            # back" followed by "shall I confirm?" (final-suite CS12 rerun). The call can still finish.
+            return ""
+        if not self.ended and self.identity_verified is not False and not self.outcomes.get("callbacks"):
+            # One callback per call (final suite CS04: four outage turns booked four callbacks).
             res = self.tool_schedule_callback("system issue during call", "")
             tools_used.append({"tool": "schedule_callback", "args": {"decided_by": "code"}, "result": res})
         return self._lang_phrase(OUTAGE_LINE)
@@ -987,13 +1096,21 @@ STATE: retailer speaking={LANG_NAMES.get(self.retailer_language, 'English')}; id
         force_note = self._apply_relative_change(retailer_text, tools_used) or self._needs_action(retailer_text)
         relative_done = bool(tools_used and tools_used[-1]["args"].get("decided_by") == "code"
                              and tools_used[-1]["tool"] == "set_item")
+        force_pending = True
         try:
             for round_no in range(MAX_TOOL_ROUNDS):
                 tools, choice = self._phase_tools(identity_checked_this_turn)
                 note = None
-                if round_no == 0 and force_note and tools is TOOLS:
-                    # after a code-applied change the model only has to SAY it: no forced tool call
-                    choice, note = ("auto" if relative_done else "required"), force_note
+                if force_pending and tools is TOOLS:
+                    # First round with the full tool set. Observed (final suite CS03): "yes, this is Om General
+                    # Store, we need 8 Aloe Vera 200 ml" -> identity confirmed in round 0, then the model only
+                    # TALKED about the stock-out, so the unmet demand was never recorded. Check again now.
+                    force_pending = False
+                    if force_note is None and not identity_ok and self.identity_verified:
+                        force_note = self._needs_action(retailer_text)
+                    if force_note:
+                        # after a code-applied change the model only has to SAY it: no forced tool call
+                        choice, note = ("auto" if relative_done else "required"), force_note
                 reply = self.llm.chat(self._request_messages(correction=note), tools, tool_choice=choice)
                 identity_checked_this_turn = identity_checked_this_turn or any(
                     tc["function"]["name"] == "confirm_identity" for tc in (reply.message.get("tool_calls") or []))
