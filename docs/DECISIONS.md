@@ -1,0 +1,169 @@
+# Decision Log
+
+Each entry records what we decided, why, and what we rejected. Use this to prepare for the interview.
+
+---
+
+### D1. LLM for language, deterministic code for business rules
+- **Decision:** The LLM handles understanding and replies. Stock checks, pricing, recommendations, quantity suggestions, order state and confirmation live in Python and are exposed to the LLM as tools.
+- **Why:** LLMs are excellent at messy multilingual speech but unreliable with numbers and rules: they may invent prices, over-commit stock or "confirm" orders early. Marico's OMS needs orders that are correct every time. Code-owned rules are testable, auditable and explainable to a sales head.
+- **Rejected:** Putting the whole catalogue and history in the prompt and letting the LLM decide. It is cheaper to build but not auditable, and it fails the stock, discount and confirmation scenarios unpredictably.
+
+### D2. Provider-agnostic LLM with a free-tier fallback chain *(revised 9 Dec)*
+- **Decision:** Use the `openai` SDK against OpenAI-compatible endpoints: Gemini, Cerebras and Groq, tried in a configurable order. On a rate limit (429) or error, fail over to the next provider. The primary is chosen by a **measured bake-off** on our own prompts (tool-call accuracy, Hindi quality, latency).
+- **Why:** Budget is ₹0. Free tiers in Dec 2026 are small and keep changing: Gemini Flash is about 20 requests/day; Flash-Lite about 500/day; Groq about 1K/day but a low tokens-per-minute cap; Cerebras about 1M tokens/day. These are third-party figures to be verified in each console. No single free tier reliably covers development, testing and a live demo. Failover is also what production would need (vendor outages).
+- **Rejected:** A single provider, where one 429 in front of the interviewers kills the demo. A local model (Ollama): unlimited, but slower on a laptop and weaker in Indic languages; kept as an optional last resort.
+- **Known weakness:** The providers differ in quality, so a failover mid-call may change tone slightly. Mitigated by a short, strict prompt and by tools that enforce correctness regardless of the model.
+
+### D5. Token budget and pre-call brief
+- **Decision:** Before the call, the engine computes a compact **brief** (retailer, due SKUs with suggested qty and stock, cross-sell candidate). It goes into the system prompt. Tools return compact JSON. Target ≤ 6K tokens per request.
+- **Why:** (1) Fewer tool round trips means lower latency, which is 20% of the score. (2) Free tiers cap tokens per minute or day, and some cap context per request. (3) The brief is exactly what a good human rep reviews before dialling.
+- **Rejected:** Dumping the whole catalogue and history into the prompt (slow, expensive, worse reasoning), and fetching everything by tool (slow).
+
+### D6. Versioned order confirmation
+- **Decision:** Each order change increments a version. `read_back_order` records which version was read. `confirm_order(version, retailer_words)` fails if they differ.
+- **Why:** Guarantees that the confirmed order is exactly the one the retailer heard (CS04, CS17, surprise "quantity change midway").
+- **Known weakness:** The LLM still interprets whether the retailer said yes. Production fix: keyword or DTMF confirmation plus an SMS order summary.
+
+### D7. Scripted scenario tests rather than only LLM-simulated retailers
+- **Decision:** The 19 data scenarios plus 6 surprise scenarios run as scripted retailer lines, graded on **structured outcomes** (order lines, flags, callbacks), not on the agent's wording.
+- **Why:** Reproducible, cheap on free tiers, and gradable automatically. An LLM-simulated retailer is used only for a few free-form runs.
+
+### D3. Browser voice instead of real telephony for the prototype
+- **Decision:** Two-way voice in a browser call console. Sarvam AI provides Indic STT/TTS, with the browser Web Speech API as fallback.
+- **Why:** The brief requires outbound calling to be simulated or consent-based. A browser demo is reliable live, and the architecture keeps the telephony adapter (Exotel/Twilio SIP) as a swap-in layer (see roadmap).
+- **Why Sarvam:** It is built for Indian languages and code-mixed speech, which matters for 10 regional languages. Windows browser TTS has few or no Indic voices.
+
+### D4. Data-quality issues found in the synthetic workbook (handled, not ignored)
+| Finding | How we handle it |
+|---|---|
+| README says 100 inventory rows and 20 scenarios; the workbook has **200** rows and **19** scenarios (CS20 missing) | Trust the data and note the discrepancy |
+| Every history row satisfies `Order_Date + Days_Since_Last_Order = 2026-11-20`, the same date as the inventory snapshot | Use **2026-11-20 as the simulated "today"** so recency maths is consistent |
+| Each retailer has exactly one history row per SKU (10 SKUs each), so it is a summary, not a transaction log | Treat it as a retailer×SKU profile (last, previous, avg monthly) |
+| **R001 Sharma Traders**, the retailer in the brief's sample call, is flagged **Do-Not-Call**; so are R025 and R082 | The call planner excludes DNC retailers; we demo the sample flow on a different Hindi retailer and show that R001 is blocked |
+| Distributors are not regional: D001 serves Jaipur and Chennai alike | Always use Retailer_Master's mapping, as the brief instructs |
+| 80 history rows are for SKUs now **out of stock** at the retailer's distributor; 188 have avg monthly qty above available stock | The recommender caps at stock and offers in-stock alternatives (CS03, CS13) |
+| 32 retailers' Preferred_Brands include brands they've never bought | Treat as a cross-sell signal |
+| 18 of 22 "Saffola Gold replenishment" retailers already buy it: this is replenishment, not cross-sell | Label correctly in logic |
+| No box/case conversion is given | Never guess; ask the retailer for pieces (CS07) |
+| Saffola Gold has two packs (1 L, 5 L); "10 litre" is ambiguous | Ask "10 one-litre packs or 2 five-litre packs?"; the README defaults to 1 L units |
+
+### D8. Languages: all 10 wired in, three verified in depth *(9 Dec, agreed)*
+- **Decision:** All 10 languages are handled end to end (prompt, STT/TTS language codes). Deep testing covers **Hindi/Hinglish, English and Telugu**.
+- **Why Telugu over Tamil:** Tamil has more retailers (15 vs 10), but quality we cannot judge is quality we cannot claim. The candidate is a native Telugu speaker, so Telugu output is checked by a human. Hindi and English are the surprise-scenario languages.
+- **Known gap:** Sarvam TTS appears not to cover Assamese (Odia unverified). Fallback: text in the native script on screen, with a Hindi or English voice. Stated openly, not hidden.
+
+### D9. No local or self-hosted model in the prototype
+- **Decision:** No Kaggle T4 or laptop model; three free cloud providers with failover.
+- **Why:** The laptop has no GPU (Intel graphics, 16 GB RAM). Kaggle notebooks aren't servers: they need a tunnel, time out, and are fragile live. Models that fit a T4 (~7–8B) are clearly weaker in Hindi and Telugu and in tool calling.
+- **Where it belongs:** The scale roadmap. At 5 lakh calls a day, a self-hosted fine-tuned model is a serious cost lever.
+
+### D10. Replenishment: periodic-review "order-up-to" per retailer × SKU
+- **Decision:** Estimate shelf stock = last qty − daily rate × days since. Due if it runs out before the next cycle plus lead time. Suggest enough for cycle + 2 days lead + 20% safety, capped by distributor stock.
+- **Why:** The standard replenishment policy for a fixed visit or call cycle, built only from fields we have. Every number can be said back to the retailer.
+- **Rejected:** "Days since last order ≥ purchase frequency". In this data it flags 74% of retailer×SKU pairs as due regardless of quantities, because SKUs are bought 7–45 days apart while cycles are 4–33 days.
+- **Known weaknesses:** Assumes the shelf was near-empty at the last delivery and sales are steady. The agent still *asks* about current stock, and the retailer's word overrides the estimate.
+
+### D11. The agent raises only the top 4 due SKUs
+- **Why:** The full due list averaged 1.5× the typical order value and up to 10 SKUs; nobody stays on a call for that. Top 4 by rupee value gives a median of 1.15× the typical order value. The rest are available if the retailer asks.
+
+### D12. Cross-sell: respect the sales-team flag, then a high data bar
+- **Decision:** Use `Cross_Sell_Opportunity` first. If it's "No clear opportunity" → **no pitch**. Otherwise, fall back to data only if ≥ 50% of same-segment peers stock the SKU. One suggestion per call, after the core order, at a trial quantity (half the peer median per cycle). The pitch uses data facts only: margin (MRP − billing), price per ml.
+- **Why:** The first version pitched to 100% of retailers. That's pushy and ignores a data signal (CS14: "relevant, non-pushy").
+- **Note:** 18 of 22 "Saffola Gold replenishment" retailers already buy it, so that flag is treated as a replenishment nudge, not a new product.
+
+### D13. Order safety rules live in code (orders.py)
+- Versioned read-back and confirmation (D6). Stock cap per mapped distributor. MOQ and whole units. No discount field exists, so none can be applied (CS08). Quantity > 3× the retailer's usual needs explicit re-confirmation (guards against STT "fifteen"/"fifty" errors). Shortfalls are recorded as **unfulfilled demand** (lost-sales signal for supply planning). Order value > 3× typical gets a review flag but is not blocked.
+- **Data note:** In this data no retailer falls below the ₹500 call threshold, so "defer low value" never fires. The rule is there for real data.
+
+### D14. Model choice by measurement: Cerebras qwen-3.8-27b primary *(9 Dec, evidence-based)*
+- **Probe** (one Hindi order sentence with a tool, per model): gemini-3.8-flash 503 overloaded; gemma-4-31b 22 s; gemini-2.5-flash-lite retired (404). Viable: gemini-3.5/3.1-flash-lite, Cerebras/Groq gpt-oss-120b and qwen-3.8-27b.
+- **Same scripted call** (Hindi → English switch, out-of-stock, boxes, change of quantity) on each primary:
+  - *Gemini 3.5 Flash-Lite:* good Hindi, but **2–10 s per turn with spikes up to 14 s**, and it ignored the language switch until the instruction was moved to the end of the prompt.
+  - *Cerebras gpt-oss-120b:* **leaked its reasoning and tool syntax into speech, and announced "order placed" without placing it.** Dropped.
+  - *Cerebras qwen-3.8-27b:* **0.6–1.5 s per turn**, clean English after the switch, kept the requested substitute quantity, and triggered the unusual-quantity guard correctly.
+  - *Groq:* fastest single request (0.3–0.5 s), but the free tier's ~8K tokens/minute is exhausted after 2 turns. Last resort only.
+- **Order:** cerebras → gemini → groq. Pinned model versions, never `-latest`.
+- **Correction (measured from API headers, 9 Dec):** Cerebras free limits are **216M tokens/day, 150K tokens/min, 450 requests/min**; the ~1M/day blog figure was wrong. Quota is not a constraint, so the scenario suite runs the **real demo configuration** (agent on Cerebras); Gemini plays the retailer. Groq confirmed at 8K tokens/min, which explains its rate limits. The occasional Cerebras 429s are therefore capacity errors, not quota; failover covers them.
+- **Lesson worth telling:** a model listed in the API is not a model you can use; measure on your own task.
+
+### D15. Code guards against LLM failure modes, each one *observed* in testing
+| Observed failure | Guard (code, not prompt) |
+|---|---|
+| Model called `confirm_identity(true)` on the opening "Hello?" | Rejected until the retailer has answered (`NOT_YET_ASKED`) |
+| Model said "order placed" with no `confirm_order` (gpt-oss) | Regex detects the claim when the order isn't confirmed → one corrective retry → otherwise not spoken |
+| Tool JSON leaked into spoken text | `speakable()` strips JSON and markdown before TTS |
+| Call ended without `end_call` | `hangup()` always saves the record; outcome inferred from code state |
+| Model reported "cross-sell accepted" for an unprompted item | Cross-sell result computed by code (pitched = product name + pack size spoken) |
+| Groq 400 on the model's invalid tool call | Treated as a model error → failover (the one exception to "no failover on 4xx") |
+| Gemini hung for 30 s | Per-request timeout 10 s; latency measured wall-clock, including failed attempts |
+- **Why code and not a better prompt:** prompts reduce failure rates; code makes the dangerous ones impossible. Both are used.
+
+### D16. Reply language decided by code each turn
+- Retailer language detected per turn: script ranges, plus common-word markers for romanised Hindi and Telugu. Passed as an explicit note on the latest message, not stored in history.
+- **Why:** In testing, "reply in the retailer's language" inside the system prompt was ignored after a switch. The same detected code will drive the STT/TTS language.
+- **Known weakness:** Marker words are a heuristic. A short English reply like "ok" keeps English, and a misfire costs one turn in the wrong language, which the retailer can correct.
+
+### D17. Fixes from the candidate's Telugu test (9 Dec, 23:30)
+| Observed | Root cause | Fix | Verified |
+|---|---|---|---|
+| Telugu → English on "50 ml, 20 pieces" | Any Latin text without marker words counted as English | **Sticky language:** switch only on explicit request, another script, marker words, or a clear English sentence (≥ 4 words, ≥ 60% common English) | Same line stays Telugu; 10 regression cases |
+| Hindi words in a Telugu call ("పిచల్లీ బార్") | Hindi examples in the shared prompt | Rules in neutral English; phrase examples only for the current reply language | Agent now says "గతసారి మీరు 12 తీసుకున్నారు…" |
+| **Order confirmed without a spoken read-back**, so the retailer didn't notice Livon 40 or Hair Gel | Read-back was a prompt rule only | **Code guard:** the spoken text must contain every line's brand and quantity, else code appends the exact list; `confirm_order` refused unless that version was spoken AND the retailer replied after it | 3 new tests; full read-back spoken in the rerun |
+| "2 box" → "how many per box?" → 2×20 = 40 | Agent asked for the conversion, then multiplied | Ask for the total pieces only; never ask the box size or multiply | Rerun captured 20 |
+| ~10K tokens/request, rate limits, 6–13 s turns | Old tool calls and results resent every turn | Drop earlier-turn tool traffic (state is in the system prompt); compact results | ~3K/request, 0.5–2.8 s, no failovers |
+
+### D7 (revised). Scenario suite uses an LLM-simulated retailer with a tight goal
+- **Evidence:** A fixed script derailed the first time the agent asked a reasonable clarifying question; every later line answered the wrong question.
+- **Decision:** Each scenario gives a simulated retailer (Gemini, to save Cerebras quota) a persona, a goal and must-say phrases (e.g. exactly "2 boxes"). Grading stays deterministic, on the call record.
+- **Trade-off:** Runs aren't identical, so key scenarios must pass 3/3. The simulator can also err; failures are read before fixing the agent.
+
+### D18. Web console: one HTTP request per turn, voice proxied through the server
+- **Decision:** FastAPI backend (`server.py`) plus a single static page (`web/`), with no build step. The browser records the utterance, and the server forwards it to Sarvam STT (auto language detection). The agent's reply goes back to Sarvam TTS. The browser's own speech is the fallback, and text input always works.
+- **Why:** The API keys never reach the browser. Auto language detection is required for mid-call switches, and the browser recognizer is locked to one language. Request/response per turn is enough for one demo call at a time.
+- **Rejected:** WebSockets with streaming audio, which would mean lower latency but far more moving parts for a 2-day build. Telephony (Twilio/Exotel) is in the roadmap, not the prototype.
+- **End of utterance:** A simple energy check, where about 1.2 s of silence after speech stops the recording; 25 s is the hard cap, under Sarvam's 30 s REST limit. Clicking the mic also stops it. The retailer can talk over the agent: starting the mic stops the agent's audio.
+- **Known weakness:** No streaming, so a turn costs STT + LLM + TTS latency in sequence, about 3–5 s. The silence threshold is fixed and will misfire in a noisy shop. A production version would use streaming STT with server-side voice activity detection.
+
+### D14 (update, 10 Dec 00:40). Agent-model bake-off: qwen on Cerebras stays primary
+Same 9 scenarios (CS01, 03, 04, 05, 07, 13, 17, T1, H2), one run each, with a simulated retailer from a different model family:
+
+| Agent model | Passed | Median turn | What failed |
+|---|---|---|---|
+| qwen-3.8-27b (Cerebras) | 4/9 | 1.4 s | Tool use: recited orders without `set_item`; one real safety bug (CS17, see D19) |
+| gemini-3.5-flash-lite | 0/9 | 5.9 s | Timeouts (10 s), HTTP 503 and rate limits on every scenario |
+| gemini-3.1-flash-lite | 2/9 | 3.5 s | Same infrastructure failures in 7/9 |
+
+- **Decision:** Keep Cerebras qwen as the primary agent model, with Gemini then Groq as failover. Fix qwen's weaknesses with code guards (D19), not by switching model.
+- **Why:** On free tiers, availability decides a live demo. Gemini's language quality cannot be judged when most calls die on its availability. Qwen failed on *behaviour*, which code can constrain. Gemini failed on *infrastructure*, which we cannot fix.
+- **Known weakness:** Qwen's Hindi spelling is sometimes off (e.g. "कनफरम"). Its fluency in Indic languages is weaker than Gemini's. A paid tier, or Sarvam's own LLM, is the production answer (roadmap).
+
+### D19. A "yes" only counts for a read-back given in the agent's last turn
+- **Observed (CS17, qwen):** The agent read back "Saffola Gold × 5", and the retailer said "make it 3". The agent *said* "3 pieces, ₹2,264" without calling `set_item`. The retailer said yes, and **5 was confirmed**. D15's guard only checked that the current version had been read back at some point, and it had, one turn earlier.
+- **Fix 1 (code):** Any agent turn that does not speak a read-back invalidates the previous one. `confirm_order` then fails with READ_BACK_NOT_HEARD, and the model must read back again. The retailer's yes always refers to what they just heard, read from code.
+- **Fix 2 (code):** If the agent asks for confirmation ("confirm / कन्फर्म / పక్కా ... ?") with no code-checked read-back in the same turn, the model gets one corrective retry. The retry shows it the order *as the system holds it* and tells it to call `set_item`/`read_back_order`. This catches the T1/H2/CS04 pattern of reciting an order that was never entered.
+- **Fix 3 (code):** The confirmation evidence stored with the order is the retailer's last utterance from the transcript, not words the model supplies. Observed: the model omitted the argument, and the order was lost.
+- **Cost:** If the retailer asks something between the read-back and the yes, the agent must read back once more. That is one extra sentence, the right trade for an order that gets dispatched.
+- **Also:** Eval and unit-test calls now write their records to their own folders, so the sales-ops dashboard only shows real console calls.
+
+### D20. Code decides the two plain "yes" moments; the model handles anything ambiguous
+- **Observed:** In the candidate's Telugu test, qwen marked "avnu andi" (yes) as *unclear* twice. In suite run fix1 (CS04, CS05), the retailer said "Haan ji, pakka kar do" to a correct read-back, and the model *said* "confirmed" without calling `confirm_order`. A won order was lost, and the retailer was told it was placed.
+- **Decision:** Code decides the two plain-yes moments.
+  - **Identity:** a pure yes ("avunu andi", "haan ji", "yes speaking") confirms identity.
+  - **Order:** a clear yes confirms the order, but only when three things hold: the retailer heard the code-built read-back of the current version in the agent's *last* turn, and that turn's last sentence was the confirmation question, and the reply has no negation, number or change word.
+  - Everything else ("nahi, 15 kar do", "haan but add oats", "okay" to a cross-sell question) goes to the model as before.
+- **Why:** These are the two decisions with real consequences, an identity disclosure and a dispatched order. A word-list check is deterministic, testable and explainable. It costs nothing when the model does call the tool, and it saves the order when it doesn't.
+- **Rejected:** A better prompt (tried; qwen still skipped the call), and switching models (D14: the alternatives are unavailable on free tiers).
+- **Known weakness:** The word lists cover Hindi, English and Telugu, and Hinglish/Tenglish romanisation. Other languages fall back to the model alone. The detector is deliberately conservative: a false "not plain yes" only costs one model turn, while a false "yes" would book an order.
+
+### D21. More guards from the same runs
+| Observed | Guard |
+|---|---|
+| "ఆరడర్ కనెక్ట్ చేశాను" (misspelt "order confirmed") passed the claim check | Order-word variants and observed garbled verbs; a second regex catches claims without the word "order" ("…is confirmed", "कन्फर्म हो गयै") |
+| After confirmation, "eesariki odhu" → agent "cancelled" the order and ended `no_order`, while the order stayed confirmed | Claims of cancelling a confirmed order are corrected; code escalates to a human. `end_call` cannot record anything but `order_placed` once confirmed |
+| "Your number has been removed" with no `set_do_not_call` (CS16) | Do-not-call promises are checked against the recorded state, with a forced correction |
+| A correction retry with `tool_choice=auto` repeated the same text | Retries use `tool_choice=required`. If the model still ignores it, **code reads the real order back** and asks the question itself |
+| Items agreed over 6 turns, `set_item` never called | The system's current order is shown on every turn, at the end of the context |
+| "english lo matladandi", then romanised Telugu flipped it back | An explicit language request locks the language until the next explicit request |
+| Competitor scheme mentioned, not logged (CS19) | A competitor or scheme word in the retailer's line adds a note to log it as market insight |
+| Wrong-person call ended without `end_call` → "dropped" | `hangup()` infers `wrong_person` / `no_order` from code state |

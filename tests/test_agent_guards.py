@@ -1,0 +1,360 @@
+"""Agent guards that must hold whatever the LLM does. No network: a fake LLM is injected."""
+import pytest
+
+from marico_agent.agent import Call, TurnLog, detect_language, speakable
+from marico_agent.data import load
+from marico_agent.llm import LLMReply
+
+
+class FakeLLM:
+    """Returns pre-scripted assistant messages, so guard logic is tested deterministically."""
+    def __init__(self, replies):
+        self.replies = list(replies)
+
+    def chat(self, messages, tools=None, temperature=0.3, tool_choice="auto"):
+        msg = self.replies.pop(0) if self.replies else {"role": "assistant", "content": "ok"}
+        return LLMReply(msg, "fake", "fake", 0.0, 0, 0, [])
+
+
+@pytest.fixture(scope="module")
+def store():
+    return load()
+
+
+def test_dnc_retailer_cannot_be_called(store):
+    with pytest.raises(PermissionError):
+        Call(store, "R001", llm=FakeLLM([]))
+
+
+def test_identity_cannot_be_confirmed_before_retailer_answers(store):
+    c = Call(store, "R003", llm=FakeLLM([]))
+    c.transcript.append(TurnLog("retailer", "Hello?"))
+    assert c.tool_confirm_identity(True)["code"] == "NOT_YET_ASKED"
+    c.transcript.append(TurnLog("retailer", "haan ji"))
+    assert c.tool_confirm_identity(True)["ok"]
+
+
+def test_cs15_history_not_in_prompt_before_identity(store):
+    c = Call(store, "R003", llm=FakeLLM([]))
+    assert "DUE ITEMS" not in c.system_prompt()
+    c.identity_verified = True
+    assert "DUE ITEMS" in c.system_prompt()
+
+
+def test_order_tools_refuse_before_identity(store):
+    c = Call(store, "R003", llm=FakeLLM([]))
+    assert c.tool_set_item(quantity=5, unit="piece", sku="P001")["code"] == "IDENTITY_NOT_CONFIRMED"
+
+
+def test_boxes_via_tool_ask_for_pieces(store):
+    c = Call(store, "R003", llm=FakeLLM([]))
+    c.identity_verified = True
+    r = c.tool_set_item(quantity=10, unit="boxes", product_query="parachute coconut oil 500 ml")
+    assert r["code"] == "UNIT_NEEDS_CLARIFICATION" and not c.order.lines
+
+
+def test_false_order_placed_claim_is_never_spoken(store):
+    lie = {"role": "assistant", "content": "Aapka order place ho gaya hai, dhanyavaad!"}
+    c = Call(store, "R003", llm=FakeLLM([lie, lie]))     # lies, and lies again on the corrective retry
+    c.identity_verified = True
+    turn = c.respond("haan confirm")
+    assert "ho gaya" not in turn.text
+
+
+def test_hangup_infers_outcome_from_code_state(store):
+    c = Call(store, "R003", llm=FakeLLM([]))
+    c.identity_verified = True
+    c.tool_set_item(quantity=2, unit="piece", sku="P001")      # draft, never confirmed
+    rec = c.hangup()
+    assert rec["outcome"]["outcome"] == "dropped" and rec["order"]["status"] == "draft"
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("Actually let's talk in English. Saffola oats are finished.", "en-IN"),
+    ("Haan ji, 500 ml ke 15 bhej do", "hi-IN"),
+    ("नमस्ते जी, स्टॉक कम है", "hi-IN"),
+    ("Sare andi, 10 pampandi", "te-IN"),
+    ("నమస్కారం గారు", "te-IN"),
+])
+def test_language_detection(text, expected):
+    assert detect_language(text, "Hindi") == expected
+
+
+def test_speakable_strips_leaked_tool_json():
+    assert speakable('Done ji!{"outcome":"order_placed"}\n- **bye**') == "Done ji! bye"
+
+
+# ---- regressions from the candidate's Telugu test (9 Dec) ------------------------
+from marico_agent.agent import next_retailer_language
+
+
+@pytest.mark.parametrize("text,current,expected", [
+    ("50 ml, 20 pieces.", "te-IN", "te-IN"),                       # neutral: must NOT switch (bug)
+    ("yes do it", "te-IN", "te-IN"),
+    ("no not now", "te-IN", "te-IN"),
+    ("livon rate entha?", "te-IN", "te-IN"),                       # bug: went English
+    ("haa cheyandi", "en-IN", "te-IN"),
+    ("Actually English lo matladandi. Can you give some discount?", "te-IN", "en-IN"),   # explicit request
+    ("Okay send 6 of the 1 kg. Also I need Livon serum 100 ml, 5 pieces.", "hi-IN", "en-IN"),
+    ("Can you give some discount?", "hi-IN", "en-IN"),
+    ("Haan ji, 500 ml ke 15 bhej dijiye", "en-IN", "hi-IN"),
+    ("Hindi mein baat karo", "en-IN", "hi-IN"),
+])
+def test_language_is_sticky_and_switches_only_on_evidence(text, current, expected):
+    assert next_retailer_language(text, current, "Telugu" if current == "te-IN" else "Hindi") == expected
+
+
+def _call_with_order(store, replies):
+    c = Call(store, "R013", llm=FakeLLM(replies))
+    c.identity_verified = True
+    c.transcript += [TurnLog("retailer", "Hello?"), TurnLog("retailer", "avunu andi")]
+    c.tool_set_item(quantity=12, unit="piece", sku="P007")
+    c.tool_set_item(quantity=8, unit="piece", sku="P014")
+    return c
+
+
+def test_read_back_is_spoken_even_if_model_skips_lines(store):
+    rb_call = {"role": "assistant", "content": "", "tool_calls": [
+        {"id": "t1", "type": "function", "function": {"name": "read_back_order", "arguments": "{}"}}]}
+    lazy = {"role": "assistant", "content": "Shall I place the order?"}      # the observed bug
+    c = _call_with_order(store, [rb_call, lazy])
+    turn = c.respond("no not now")
+    assert "Saffola Gold 5 litre x 12" in turn.text and "Set Wet Hair Gel 250 g x 8" in turn.text
+
+
+def test_confirm_refused_until_retailer_heard_read_back(store):
+    c = _call_with_order(store, [])
+    v = c.tool_read_back_order()["version"]
+    assert c.tool_confirm_order("yes")["code"] == "READ_BACK_NOT_HEARD"   # not spoken yet
+    c._ensure_read_back_spoken("Saffola Gold 5 litre 12, Set Wet 8, total Rs 10,640. Confirm?")
+    c.transcript.append(TurnLog("agent", "..."))
+    assert c.tool_confirm_order("yes")["code"] == "READ_BACK_NOT_HEARD"   # retailer hasn't replied
+    c.transcript.append(TurnLog("retailer", "yes confirm"))
+    assert c.tool_confirm_order("yes confirm")["ok"]
+
+
+def test_change_after_spoken_read_back_needs_new_read_back(store):
+    c = _call_with_order(store, [])
+    v = c.tool_read_back_order()["version"]
+    c._ensure_read_back_spoken("Saffola Gold 12, Set Wet 8")
+    c.transcript += [TurnLog("agent", "..."), TurnLog("retailer", "make set wet 5")]
+    c.tool_set_item(quantity=5, unit="piece", sku="P014")
+    assert not c.tool_confirm_order("yes")["ok"]
+
+
+# ---- regressions from the first scenario-suite run (10 Dec, 00:00) -----------------
+def test_opening_turn_offers_no_tools(store):
+    seen = {}
+
+    class Spy(FakeLLM):
+        def chat(self, messages, tools=None, temperature=0.3, tool_choice="auto"):
+            seen.setdefault("calls", []).append((tools and [x["function"]["name"] for x in tools], tool_choice))
+            seen["tools"] = tools
+            return super().chat(messages, tools, temperature)
+    c = Call(store, "R003", llm=Spy([{"role": "assistant", "content": "Namaste ji"}]))
+    c.start()
+    assert seen["tools"] is None
+
+
+def test_end_call_refused_before_retailer_answers(store):
+    c = Call(store, "R003", llm=FakeLLM([]))
+    c.transcript.append(TurnLog("retailer", "Hello?"))
+    assert c.tool_end_call("wrong_person")["code"] == "TOO_EARLY" and not c.ended
+
+
+def test_duplicate_tool_call_in_same_turn_not_repeated(store):
+    rb = lambda i: {"role": "assistant", "content": "", "tool_calls": [
+        {"id": f"t{i}", "type": "function", "function": {"name": "read_back_order", "arguments": "{}"}}]}
+    c = _call_with_order(store, [rb(1), rb(2), {"role": "assistant", "content": "Saffola 12, Set Wet 8. Confirm?"}])
+    turn = c.respond("bas itna hi")
+    codes = [t["result"].get("code") for t in turn.tools]
+    assert codes == ["OK", "DUPLICATE_CALL"] or codes[1] == "DUPLICATE_CALL"
+
+
+def test_speakable_strips_leaked_xml_markup():
+    assert speakable("क्या यह Friends Provisions है? </parameter </function </invoke") == "क्या यह Friends Provisions है?"
+
+
+def test_identity_phase_forces_confirm_identity_only(store):
+    seen = {}
+
+    class Spy(FakeLLM):
+        def chat(self, messages, tools=None, temperature=0.3, tool_choice="auto"):
+            seen.setdefault("calls", []).append(([x["function"]["name"] for x in tools] if tools else None, tool_choice))
+            return super().chat(messages, tools, temperature)
+    idc = {"role": "assistant", "content": "", "tool_calls": [{"id": "i1", "type": "function", "function": {
+        "name": "confirm_identity", "arguments": '{"status": "unclear"}'}}]}
+    c = Call(store, "R003", llm=Spy([{"role": "assistant", "content": "Namaste, kya yeh Friends Provisions hai?"},
+                                     idc, {"role": "assistant", "content": "Main Ravi, Marico se. Friends Provisions?"}]))
+    c.start()
+    turn = c.respond("kaun bol raha hai?")
+    assert seen["calls"][0] == (None, "auto")                              # greeting: no tools
+    assert seen["calls"][1] == (["confirm_identity"], "required")          # identity: forced, alone
+    assert seen["calls"][2] == (None, "auto")                              # unclear: just ask again
+    assert c.identity_verified is None and "Ravi" in turn.text
+
+
+# ---- regressions from the model bake-off (10 Dec, 00:30) ---------------------------
+def _tc(name, args="{}", i="x"):
+    return {"role": "assistant", "content": "", "tool_calls": [
+        {"id": i, "type": "function", "function": {"name": name, "arguments": args}}]}
+
+
+def test_cs17_stale_read_back_cannot_confirm(store):
+    """Observed (qwen, CS17): read-back of 'Saffola x 5' was spoken, the retailer said 'make it 3',
+    the model SAID '3 pieces' without set_item, retailer said yes, and 5 was confirmed.
+    Confirmation must follow a read-back in the agent's LAST turn, not any earlier one."""
+    phantom = {"role": "assistant", "content": "Theek hai, Saffola Gold 3 piece, total Rs 2,264. Confirm kar doon?"}
+    c = _call_with_order(store, [_tc("read_back_order", i="a"), {"role": "assistant", "content": "Confirm?"},
+                                 phantom, phantom,                          # ignores the correction, too
+                                 _tc("confirm_order", '{"retailer_words": "haan"}', i="b"),
+                                 {"role": "assistant", "content": "ok"}])
+    c.respond("bas itna hi")                       # read-back spoken (code appends exact lines)
+    c.respond("Saffola 3 hi kar do")               # phantom change, no set_item
+    turn = c.respond("haan kar do")
+    assert turn.tools[0]["result"]["code"] == "READ_BACK_NOT_HEARD"
+    assert c.order.status != "confirmed"
+
+
+def test_asking_to_confirm_without_read_back_triggers_correction(store):
+    """Observed (qwen, T1/H2/CS04): the model recited an order and asked 'confirm?' without
+    set_item/read_back_order, so the retailer's yes could never be honoured. Code asks again."""
+    phantom = {"role": "assistant", "content": "Aapka order: Saffola Gold 5 litre 12, Set Wet 8. Confirm kar doon?"}
+    c = _call_with_order(store, [phantom, _tc("read_back_order"), {"role": "assistant", "content": "Confirm karein?"}])
+    turn = c.respond("bas itna hi")
+    assert [t["tool"] for t in turn.tools] == ["read_back_order"]
+    assert c.read_back_spoken_version == c.order.version
+
+
+def test_confirm_evidence_comes_from_transcript_not_model(store):
+    """confirm_order without retailer_words (observed BAD_ARGUMENTS) uses the retailer's actual words."""
+    c = _call_with_order(store, [])
+    c.tool_read_back_order()
+    c._ensure_read_back_spoken("Saffola Gold 5 litre 12, Set Wet 8, total. Confirm?")
+    c.transcript += [TurnLog("agent", "..."), TurnLog("retailer", "haan confirm karo")]
+    r = c.tool_confirm_order()
+    assert r["ok"] and c.order.confirmation_utterance == "haan confirm karo"
+
+
+# ---- regressions from the candidate's second Telugu call (10 Dec, 00:50) ----------
+from marico_agent.agent import is_plain_yes
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("avnu andi", True), ("avnu", True), ("haan ji", True), ("జీ", False), ("Yes, speaking.", True),
+    ("అవును అండి", True), ("हाँ जी", True), ("andi", False), ("ji", False), ("haan ji boliye kya chahiye", False),
+    ("ledu andi", False), ("no", False),
+])
+def test_plain_yes(text, expected):
+    assert is_plain_yes(text) is expected
+
+
+def test_plain_yes_confirms_identity_in_code(store):
+    """Observed: qwen marked 'avnu andi' as unclear twice. Code decides a plain yes."""
+    c = Call(store, "R013", llm=FakeLLM([{"role": "assistant", "content": "Namaskaram"},
+                                         {"role": "assistant", "content": "Saffola Gold 12 pampamantara?"}]))
+    c.start()
+    turn = c.respond("avnu andi")
+    assert c.identity_verified is True and turn.tools[0]["args"]["decided_by"] == "code"
+
+
+def test_explicit_language_request_locks(store):
+    c = _call_with_order(store, [{"role": "assistant", "content": "Sure."}, {"role": "assistant", "content": "Ok."}])
+    c.respond("english lo matladandi")
+    c.respond("saffola gold ayipoyiindhi andi. konni ekkuva kavali eesari")
+    assert c.retailer_language == "en-IN"
+
+
+def test_misspelled_telugu_claim_is_caught(store):
+    c = _call_with_order(store, [])
+    assert c._claims_unplaced_order("సరే అండి, ఆరడర్ కనెక్ట్ చేశాను. ధన్యవాదాలు అండి.")
+
+
+def test_ignored_correction_falls_back_to_code_read_back(store):
+    """Model asks to confirm an order it never entered and ignores the forced correction:
+    code reads the REAL order back, then asks the question."""
+    phantom = {"role": "assistant", "content": "Saffola 16, Livon 12, total Rs 15792, ఆరడర్ కన్ఫర్మ్ చేయమంటారా?"}
+    c = _call_with_order(store, [phantom, phantom])
+    turn = c.respond("eesariki odhu andi")
+    assert "Saffola Gold 5 litre x 12" in turn.text and "15792" not in turn.text
+    assert turn.text.index("Saffola Gold 5 litre x 12") < turn.text.index("?")
+    assert c.read_back_spoken_version == c.order.version
+
+
+def test_confirmed_order_cannot_be_cancelled_or_ended_as_no_order(store):
+    c = _call_with_order(store, [])
+    c.tool_read_back_order()
+    c._ensure_read_back_spoken("Saffola Gold 5 litre 12, Set Wet 8. Confirm?")
+    c.transcript += [TurnLog("agent", "..."), TurnLog("retailer", "haa confirm")]
+    assert c.tool_confirm_order()["ok"]
+    lie = {"role": "assistant", "content": "సరే అండి, ఆర్డర్ రద్దు చేశాను."}
+    c.llm = FakeLLM([lie, lie])
+    turn = c.respond("eesariki odhu andi")
+    assert "రద్దు" not in turn.text and any(i["escalate"] for i in c.outcomes["issues"])
+    c.tool_end_call("no_order")
+    assert c.outcomes["end"]["outcome"] == "order_placed"
+
+
+# ---- regressions from suite run qwen-fix1 (10 Dec, 01:00) ---------------------------
+from marico_agent.agent import is_clear_confirmation
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("Haan ji, pakka kar do. Thank you.", True), ("Yes, confirm that. Thanks! Bye.", True), ("haa confirm", True),
+    ("సరే అండి, పంపండి", True), ("हाँ जी, कर दो", True), ("okay", True),
+    ("Nahi nahi, 10 nahi, 15 kar do.", False), ("haan, but add oats also", False), ("okay inko 5 extra kuda pampandi", False),
+    ("eesariki odhu andi", False), ("ruko, ek minute", False), ("haan 12 kar do", False), ("कितना हुआ?", False),
+])
+def test_clear_confirmation(text, expected):
+    assert is_clear_confirmation(text) is expected
+
+
+def _heard_read_back(c):
+    c.tool_read_back_order()
+    text = c._ensure_read_back_spoken("Saffola Gold 5 litre 12, Set Wet 8, total Rs 10,640. Shall I confirm?")
+    c.transcript.append(TurnLog("agent", text))
+
+
+def test_okay_to_a_cross_sell_question_does_not_confirm(store):
+    c = _call_with_order(store, [{"role": "assistant", "content": "Livon 3 add karoon?"}])
+    c.tool_read_back_order()
+    c._ensure_read_back_spoken("Saffola Gold 5 litre 12, Set Wet 8. Livon Serum bhi try karenge?")
+    c.transcript.append(TurnLog("agent", "Saffola Gold 5 litre 12, Set Wet 8. Livon Serum bhi try karenge?"))
+    c.respond("okay")
+    assert c.order.status == "draft"
+
+
+def test_code_confirms_plain_yes_after_read_back(store):
+    """Observed CS04/CS05: the model said 'confirmed' without calling confirm_order."""
+    c = _call_with_order(store, [{"role": "assistant", "content": "Dhanyavaad!"}])
+    _heard_read_back(c)
+    turn = c.respond("Haan ji, pakka kar do. Thank you.")
+    assert c.order.status == "confirmed" and turn.tools[0]["args"]["decided_by"] == "code"
+
+
+def test_change_after_read_back_is_not_auto_confirmed(store):
+    c = _call_with_order(store, [{"role": "assistant", "content": "Theek hai"}])
+    _heard_read_back(c)
+    c.respond("Nahi nahi, 10 nahi, 15 kar do.")
+    assert c.order.status == "draft"
+
+
+@pytest.mark.parametrize("text", ["Your order for 6 pieces of Parachute Coconut Oil 500 ml is confirmed. Thank you, bye.",
+                                  "हो गयै जी, Parachute Coconut Oil 500 ml, 15 piece कन्फर्म हो गयै।"])
+def test_claims_without_order_word_are_caught(store, text):
+    c = _call_with_order(store, [])
+    assert c._claims_unplaced_order(text)
+
+
+def test_unrecorded_do_not_call_promise_is_caught(store):
+    c = _call_with_order(store, [])
+    assert c._claims_unrecorded_dnc("जी, खेद है। आपका नंबर हटा दिया गया है, अब कॉल नहीं आएगा।")
+    c.tool_set_do_not_call("asked")
+    assert not c._claims_unrecorded_dnc("आपका नंबर हटा दिया गया है")
+
+
+def test_hangup_after_wrong_person_records_wrong_person(store):
+    c = Call(store, "R003", llm=FakeLLM([]))
+    c.transcript += [TurnLog("retailer", "Hello?"), TurnLog("agent", "?"), TurnLog("retailer", "galat number")]
+    c.tool_confirm_identity("wrong_person")
+    assert c.hangup()["outcome"]["outcome"] == "wrong_person"

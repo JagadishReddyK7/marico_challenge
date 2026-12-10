@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Marico AI Sales Agent: Call Console</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <div class="brand"><span class="logo">M</span> AI Sales Agent <span class="sub">General Trade telecalling · prototype</span></div>
+  <nav>
+    <button class="tab active" data-tab="console">Call console</button>
+    <button class="tab" data-tab="dashboard">Sales-ops dashboard</button>
+  </nav>
+  <div class="settings">
+    <label>Voice
+      <select id="voiceEngine">
+        <option value="sarvam">Sarvam (Indic, auto language)</option>
+        <option value="browser">Browser (free, fixed language)</option>
+        <option value="off">Off (text only)</option>
+      </select>
+    </label>
+    <label class="chk"><input type="checkbox" id="handsFree" checked> Hands-free</label>
+  </div>
+</header>
+
+<main id="console" class="view active">
+  <section class="panel queue">
+    <h2>Today's call queue <small id="queueMeta"></small></h2>
+    <input id="queueSearch" placeholder="Search retailer, city, language…">
+    <ul id="queueList"></ul>
+  </section>
+
+  <section class="panel call">
+    <div class="callHead">
+      <div>
+        <h2 id="callTitle">Select a retailer to call</h2>
+        <div id="callSub" class="muted"></div>
+      </div>
+      <div class="chips">
+        <span id="chipLang" class="chip hidden"></span>
+        <span id="chipId" class="chip hidden"></span>
+        <span id="chipLat" class="chip hidden"></span>
+      </div>
+    </div>
+    <div id="brief" class="brief hidden"></div>
+    <div id="transcript" class="transcript"></div>
+    <div class="controls">
+      <button id="btnStart" class="primary" disabled>Start call</button>
+      <button id="btnMic" class="mic" disabled title="Speak (click to start / stop)">🎤</button>
+      <input id="textInput" placeholder="…or type what the retailer says" disabled>
+      <button id="btnSend" disabled>Send</button>
+      <button id="btnHang" class="danger" disabled>Hang up</button>
+    </div>
+    <div id="status" class="status muted"></div>
+  </section>
+
+  <section class="panel side">
+    <h2>Order <span id="orderStatus" class="badge">-</span></h2>
+    <table class="order"><thead><tr><th>Product</th><th>Qty</th><th>₹</th></tr></thead><tbody id="orderLines"></tbody>
+      <tfoot><tr><td>Total</td><td></td><td id="orderTotal">0</td></tr></tfoot></table>
+    <div id="omsBox" class="oms hidden"></div>
+    <h3>Call events</h3>
+    <ul id="events" class="events"></ul>
+    <h3>Agent actions <small class="muted">(tools the LLM called; rules enforced in code)</small></h3>
+    <ul id="toolLog" class="toollog"></ul>
+    <details><summary>Structured order record (OMS JSON)</summary><pre id="orderJson">-</pre></details>
+  </section>
+</main>
+
+<main id="dashboard" class="view">
+  <div class="kpis" id="kpis"></div>
+  <div class="grid2">
+    <section class="panel"><h2>Outcomes</h2><div id="dOutcomes"></div><h3>Cross-sell</h3><div id="dCross"></div></section>
+    <section class="panel"><h2>Escalations for human reps</h2><ul id="dEsc" class="events"></ul></section>
+    <section class="panel"><h2>Callbacks scheduled</h2><ul id="dCb" class="events"></ul></section>
+    <section class="panel"><h2>Demand sensing</h2><h3>Unfulfilled demand (lost sales)</h3><ul id="dUnf" class="events"></ul>
+      <h3>Market insights</h3><ul id="dIns" class="events"></ul><h3>Do-not-call requests</h3><ul id="dDnc" class="events"></ul></section>
+  </div>
+</main>
+<script src="/static/app.js"></script>
+</body>
+</html>
