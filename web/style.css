@@ -69,3 +69,5 @@ pre { font-size:11px; background:#fafbfc; padding:8px; border-radius:6px; overfl
 .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
 .bar { display:flex; align-items:center; gap:8px; font-size:12px; margin:3px 0; }
 .bar .b { height:10px; background:var(--brand); border-radius:3px; }
+.meter { width:46px; height:8px; background:#eef0f4; border-radius:4px; overflow:hidden; }
+#micLevel { height:100%; width:0; background:var(--ok); transition:width .08s; }

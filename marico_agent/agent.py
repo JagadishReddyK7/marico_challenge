@@ -10,6 +10,7 @@ Key design choices (see docs/DECISIONS.md):
 """
 from __future__ import annotations
 
+import inspect
 import json
 import re
 import time
@@ -23,7 +24,7 @@ from .data import DataStore
 from .llm import LLM
 from .orders import Order
 from .planner import CallBrief, call_brief
-from .recommender import alternatives
+from .recommender import alternatives, suggest_for_shelf_stock
 
 AGENT_NAME = "Ravi"
 MAX_TOOL_ROUNDS = 6
@@ -116,6 +117,7 @@ PHRASEBOOK = {
 }
 
 
+READ_BACK_WORDS = {"Hindi": ("आपका ऑर्डर:", "कुल"), "Telugu": ("మీ ఆర్డర్:", "మొత్తం"), "English": ("Your order:", "Total")}
 CONFIRM_QUESTION = {   # appended by code when it forces a read-back itself
     "Hindi": "ऑर्डर कन्फर्म कर दूँ?",
     "Telugu": "ఆర్డర్ కన్ఫర్మ్ చేయమంటారా అండి?",
@@ -156,6 +158,41 @@ def is_clear_confirmation(text: str) -> bool:
     return bool(_CONFIRM_YES.search(text or "")) and not _NOT_PLAIN.search(text or "")
 
 
+_SIZE_OR_PRICE = re.compile(r"(rs\.?|₹|रु|రూ)\s*[\d,]+(\.\d+)?|\d+(\.\d+)?\s*(ml|g|gm|gms|kg|l|ltr|litre|liter|"
+                            r"लीटर|ग्राम|లీటర్|గ్రాము)\b|\d{1,2}(:\d{2})?\s*(am|pm|baje|బజే|గంట)", re.I)
+
+
+# "That's all" (D22): the retailer closes the list; the agent must stop offering items and read back.
+_THATS_ALL = re.compile(r"\b(bas|bas itna|itna hi|aur kuch nahi|kuch aur nahi|that'?s all|nothing else|no more|"
+                        r"inka emi vaddu|inkem vaddu|inka em vaddu|inkemi vaddu|inka emi oddu|inkem oddu|anthe|ante chalu|"
+                        r"chaalu|chalu)\b|बस|इतना ही|और कुछ नहीं|అంతే|ఇంకేమీ వద్దు|ఇంక ఏమీ వద్దు|చాలు", re.I)
+
+
+# Quantities spoken as words, and relative changes (observed: "ఒకటి తక్కువ పంపించండి" = "send one less"
+# had no digit, so nothing forced the model to act and the change was only *said*). "do" is NOT
+# here: in Hindi it is mostly "give" ("kar do").
+_QTY_WORDS = re.compile(
+    r"\b(one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|twenty|dozen|ek|teen|char|chaar|"
+    r"paanch|panch|chhe|saat|aath|nau|das|barah|pandrah|bees|okati|rendu|moodu|mudu|nalugu|aidu|aaru|edu|enimidi|"
+    r"tommidi|padi|iravai|less|more|extra|kam|zyada|jyada|takkuva|ekkuva|inko|half)\b|"
+    r"एक|तीन|चार|पांच|पाँच|छह|सात|आठ|नौ|दस|बीस|दर्जन|कम|ज़्यादा|ज्यादा|"
+    r"ఒకటి|ఒక్క|రెండు|మూడు|నాలుగు|ఐదు|ఆరు|ఏడు|ఎనిమిది|తొమ్మిది|పది|ఇరవై|డజన్|తక్కువ|ఎక్కువ|ఇంకో|ఇంకొక", re.I)
+
+
+def has_quantity(text: str) -> bool:
+    """A quantity (digits or number/change words), not a pack size ("5 litre"), price ("Rs 1,680") or time ("5 pm")."""
+    t = _SIZE_OR_PRICE.sub(" ", text or "")
+    return bool(re.search(r"\d", t) or _QTY_WORDS.search(t))
+
+
+_DECREASE = re.compile(r"\b(less|kam|takkuva|minus|reduce|ghata|ghatao)\b|कम|घटा|తక్కువ|తగ్గించ", re.I)
+
+# A refusal of the item just offered (D23). "ledu/లేదు" is NOT here: "stock ledu" means they NEED it.
+_REFUSAL = re.compile(r"\b(vaddu|vaddandi|oddu|odhu|odu|nahi chahiye|nahin chahiye|mat bhejo|no thanks|not needed|"
+                      r"don'?t need|don'?t want|no|nahi|nahin|avasaram ledu)\b|వద్దు|వద్దండి|అవసరం లేదు|"
+                      r"नहीं चाहिए|नही चाहिए|मत भेजो|ज़रूरत नहीं|जरूरत नहीं", re.I)
+
+
 # Retailer mentions competition or a scheme -> the model is told to log it (CS19: it did not).
 _MARKET_SIGNAL = re.compile(r"\b(dabur|bajaj|emami|patanjali|fortune|dhara|hul|unilever|clinic plus|navratna|"
                             r"keo karpin|scheme|offer|free|discount|competitor|competition)\b|स्कीम|ऑफर|फ्री|"
@@ -192,8 +229,25 @@ def next_retailer_language(text: str, current: str, preferred: str) -> str:
     return current
 
 
+# Systematic misspellings OBSERVED from qwen in Telugu and Hindi (voice tests, suite transcripts). Fixed
+# before TTS so the retailer hears the right word. Small, explicit list; grows only from observations.
+SPELLING_FIXES = [
+    (r"ఆరడర్|ఆర్డరు(?=\s)", "ఆర్డర్"), (r"కనెరమ్|కనఫర్మ్|కన్ఫరమ్|కన్ఫమ్|కనెక్ట్(?= (చేయ|అయ|చేశా))", "కన్ఫర్మ్"),
+    (r"మొతం", "మొత్తం"), (r"ఇప్పడు", "ఇప్పుడు"), (r"గతసారీ", "గతసారి"), (r"ఈసారీ", "ఈసారి"),
+    (r"कनफरम|कनफर्म|कन्फरम|कंफरम", "कन्फर्म"), (r"आपकें", "आपके"), (r"आपनੇ", "आपने"), (r"धन्यवद", "धन्यवाद"),
+    (r"सटॉक", "स्टॉक"), (r"बतइए", "बताइए"), (r"गयै", "गया"),
+]
+
+
+def fix_spelling(text: str) -> str:
+    for pat, good in SPELLING_FIXES:
+        text = re.sub(pat, good, text)
+    return text
+
+
 def speakable(text: str) -> str:
-    """What reaches TTS: no leaked JSON/tool syntax, markdown or line breaks."""
+    """What reaches TTS: no leaked JSON/tool syntax, markdown or line breaks; known misspellings fixed."""
+    text = fix_spelling(text)
     text = re.sub(r"\{[^{}]*\}", " ", text)
     # leaked pseudo-XML tool markup, observed from qwen: "</parameter </invoke </function"
     text = re.sub(r"</?\s*(parameter|invoke|function|tool_call|tool|arguments)\b[^>\n]*>?", " ", text, flags=re.I)
@@ -217,6 +271,9 @@ TOOLS = [
         ["status"]),
     _fn("search_products", "Find catalogue products, price, pack sizes, stock. Query in English.",
         {"query": {"type": "string", "description": "e.g. 'parachute coconut oil 200 ml', 'saffola oats'"}}, ["query"]),
+    _fn("record_shelf_stock", "The retailer said how many of an item they still HAVE on the shelf (not an order). "
+        "Returns the recomputed suggested order quantity.",
+        {"quantity": {"type": "integer"}, "sku": {"type": "string"}, "product_query": {"type": "string"}}, ["quantity"]),
     _fn("set_item", "Add or change an order line. mode=set gives the FINAL quantity; mode=add adds to it ('5 more').",
         {"sku": {"type": "string", "description": "SKU id if known, e.g. P001"},
          "product_query": {"type": "string", "description": "English product text if SKU unknown"},
@@ -282,6 +339,7 @@ class Call:
         self.ended_by = None
         self._ask_confirm_after_read_back = False
         self._turn_tools: list = []
+        self.declined: dict[str, str] = {}   # sku -> label: refused this call, never offered again (D23)
         self.language_locked = False   # set by an explicit "talk in X" request (see respond)
         self.read_back_spoken_version: int | None = None   # order version the retailer actually heard
         self.read_back_spoken_at = 10**9                    # transcript length right after that read-back
@@ -389,6 +447,17 @@ STATE: retailer speaking={LANG_NAMES.get(self.retailer_language, 'English')}; id
             return {"ok": False, "code": "IDENTITY_NOT_CONFIRMED", "message": "Confirm you are speaking with the shop first."}
         return None
 
+    def tool_record_shelf_stock(self, quantity: int, sku: str | None = None, product_query: str | None = None) -> dict:
+        if not self.identity_verified:
+            return {"ok": False, "code": "IDENTITY_NOT_CONFIRMED", "message": "Confirm identity first."}
+        sku, err = self._resolve_sku(sku, product_query)
+        if err:
+            return err
+        res = suggest_for_shelf_stock(self.store, self.retailer.id, sku, max(0, int(quantity)))
+        self.outcomes.setdefault("shelf_stock", {})[sku] = res["on_hand"]   # demand-sensing data
+        return {"ok": True, **res, "instruction": "Not an order line. If the retailer also asked for a quantity, call "
+                                                  "set_item for it; otherwise offer suggested_qty."}
+
     def tool_search_products(self, query: str) -> dict:
         res = resolve_product(self.store, query, self.retailer.id)
         bought = {h.sku: h for h in self.store.history_for(self.retailer.id)}
@@ -408,6 +477,12 @@ STATE: retailer speaking={LANG_NAMES.get(self.retailer_language, 'English')}; id
                       product_query: str | None = None, mode: str = "set", confirm_unusual: bool = False) -> dict:
         if (g := self._guard_identity()):
             return g
+        said = next((t.text for t in reversed(self.transcript) if t.role == "retailer"), "")
+        if mode == "add" and _DECREASE.search(said):
+            # Observed: "ఒకటి తక్కువ" (one LESS) -> set_item(1, mode=add): 9 became 10.
+            return {"ok": False, "code": "DIRECTION_MISMATCH",
+                    "message": "The retailer asked for LESS. Use mode=set with the reduced FINAL quantity "
+                               "(current quantity minus what they said)."}
         s, err = self._resolve_sku(sku, product_query)
         if err:
             return err
@@ -453,8 +528,9 @@ STATE: retailer speaking={LANG_NAMES.get(self.retailer_language, 'English')}; id
         P = self.store.products
         complete = all(P[s].brand.lower() in low and re.search(rf"(?<!\d){q}(?!\d)", text) for s, q in o.lines.items())
         if not complete:
-            text = (text + " " if text else "") + "Order: " + "; ".join(self._line_texts()) + \
-                   f". Total Rs {o.total():,.0f}."
+            lbl, tot = self._lang_phrase(READ_BACK_WORDS)
+            text = (text + " " if text else "") + f"{lbl} " + "; ".join(self._line_texts()) + \
+                   f". {tot} Rs {o.total():,.0f}."
         self.read_back_spoken_version = o.version
         self.read_back_spoken_at = len(self.transcript) + 1    # index after this agent turn is appended
         return text
@@ -539,6 +615,13 @@ STATE: retailer speaking={LANG_NAMES.get(self.retailer_language, 'English')}; id
             return {"ok": False, "code": "DUPLICATE_CALL",
                     "message": "Already done this turn. Do not call it again: reply to the retailer now."}
         seen.add(key)
+        # Observed: qwen sent set_item(item=...) / (product=...), two wasted rounds (~1.5 s) per turn.
+        for alias in ("item", "product", "product_name", "name"):
+            if alias in args and "product_query" not in args and name in ("set_item", "record_shelf_stock"):
+                args["product_query"] = args.pop(alias)
+        # Drop arguments the tool does not take (observed: record_shelf_stock(unit=...) cost a full ~3 s round).
+        params = inspect.signature(fn).parameters
+        args = {k: v for k, v in args.items() if k in params}
         try:
             return fn(**args)
         except TypeError as e:  # wrong/missing arguments from the model: tell it, don't crash the call
@@ -589,6 +672,14 @@ STATE: retailer speaking={LANG_NAMES.get(self.retailer_language, 'English')}; id
         if self.identity_verified and _MARKET_SIGNAL.search(self.transcript[-1].text if self.transcript else ""):
             note += ("\n[The retailer mentioned a competitor, scheme or price: record it with "
                      "log_issue(type='market_insight', escalate=false) as well as replying.]")
+        if self.identity_verified and self.order.status == "draft" and (self.declined or
+                                                                         (self.brief.cross_sell and not self._cross_sell_allowed())):
+            # D23. Observed (voice test): Hair Gel refused, offered again with another number; then a Set Wet
+            # trial straight after. Refusals are remembered by code, not by the model.
+            refused = ", ".join(self.declined.values()) or "none"
+            note += f"\n[Retailer REFUSED this call: {refused}. Never offer these again."
+            note += (" Do NOT pitch the cross-sell either: they refused that brand.]" if not self._cross_sell_allowed()
+                     else "]")
         if self.identity_verified and self.order.status == "draft":
             # Observed (qwen): the retailer agreed to 4 items over 6 turns and set_item was never called;
             # the model kept the order "in its head". Showing the system's order on EVERY turn, at the end
@@ -638,12 +729,74 @@ STATE: retailer speaking={LANG_NAMES.get(self.retailer_language, 'English')}; id
         return self.order.status != "confirmed" and bool(
             self._CLAIM_RE.search(text or "") or self._CLAIM_VERB_RE.search(text or ""))
 
+    def _offered_sku(self) -> str | None:
+        """The single product the agent's LAST sentence asked about (brands stay in Latin script, D16)."""
+        last = next((t.text for t in reversed(self.transcript) if t.role == "agent"), "")
+        final = re.split(r"(?<=[.।!?])\s+", last.strip())[-1] if last.strip() else ""
+        low = final.lower()
+        hits = [p.sku for p in self.store.products.values() if f"{p.name} {p.pack_size}".lower() in low]
+        if not hits:
+            hits = [p.sku for p in self.store.products.values() if p.name.lower() in low]
+        return hits[0] if len(set(hits)) == 1 else None
+
+    def _note_refusal(self, retailer_text: str):
+        if self.identity_verified and _REFUSAL.search(retailer_text) and not has_quantity(retailer_text) \
+                and not is_clear_confirmation(retailer_text):
+            sku = self._offered_sku()
+            if sku and sku not in self.order.lines:
+                self.declined[sku] = self.store.products[sku].label
+
+    def _offers_declined(self, text: str) -> bool:
+        """The reply asks about a product the retailer already refused this call."""
+        if not self.declined or "?" not in (text or ""):
+            return False
+        final = re.split(r"(?<=[.।!?])\s+", text.strip())[-1].lower()
+        return any(self.store.products[s].name.lower() in final for s in self.declined)
+
+    def _cross_sell_allowed(self) -> bool:
+        cs = self.brief.cross_sell
+        if cs is None:
+            return False
+        declined_brands = {self.store.products[s].brand for s in self.declined}
+        return cs.sku not in self.declined and self.store.products[cs.sku].brand not in declined_brands
+
+    def _needs_action(self, retailer_text: str) -> str | None:
+        """D22. Observed (candidate's voice test): "5 unnay inko 10 kavali" -> agent said "సరే అండీ" and
+        moved on; nothing was ever entered. When the retailer's reply carries a number, or a plain yes to
+        a quantity the agent proposed, the FIRST model round must be a tool call. The model still decides
+        which tool and what quantity; it just cannot answer in words only."""
+        if not self.identity_verified or self.order.status != "draft":
+            return None
+        last_agent = next((t.text for t in reversed(self.transcript) if t.role == "agent"), "")
+        proposed_qty = has_quantity(last_agent) and "?" in last_agent and not self._last_agent_asked_to_confirm()
+        if self.order.lines and _THATS_ALL.search(retailer_text) and not has_quantity(retailer_text):
+            return ("[SYSTEM: the retailer says that is all. Do NOT offer more items. Call read_back_order now, "
+                    "then say every line and the total and ask for confirmation.]")
+        if has_quantity(retailer_text) or (proposed_qty and is_clear_confirmation(retailer_text)):
+            return ("[SYSTEM: the retailer's reply contains a quantity or agrees to one. Act with a tool now: set_item "
+                    "for what they want to ORDER (mode=add for 'more'), record_shelf_stock if a number is what they "
+                    "still HAVE on the shelf, or schedule_callback for a time. Then reply.]")
+        return None
+
     def _last_agent_asked_to_confirm(self) -> bool:
         """The agent's LAST sentence must be the confirmation question, so a bare "okay" cannot
         answer some other question (e.g. a cross-sell offer) and confirm the order by accident."""
         last = next((t.text for t in reversed(self.transcript) if t.role == "agent"), "")
         final_sentence = re.split(r"(?<=[.।!?])\s+", last.strip())[-1] if last.strip() else ""
         return bool(self._ASK_CONFIRM_RE.search(final_sentence))
+
+    # Observed CS06/CS10: "हमारे ज़िम्मेदार अधिकारी इस बात का हल करेंगे" / "हमारा सेल्समैन जल्द ही आपसे बात करेगा"
+    # with no log_issue: a promise of human follow-up that nobody would ever receive.
+    _ESCALATION_PROMISE_RE = re.compile(
+        r"(सेल्समैन|salesman|अधिकारी|प्रतिनिधि|टीम|मैनेजर|team|representative|\brep\b|manager|officer|"
+        r"ప్రతినిధి|సేల్స్|అధికారి|మేనేజర్|టీమ్).{0,60}(बात कर|संपर्क|कॉल कर|फ़ोन कर|फोन कर|हल कर|आएग|"
+        r"call|contact|reach|get back|resolve|visit|కాల్ చేస|మాట్లాడ|పరిష్కర|వస్తార)", re.I | re.S)
+    _HUMAN_WORDS_RE = re.compile(r"salesman|insaan|human|real|person|banda|aadmi|manager|सेल्समैन|इंसान|आदमी|"
+                                 r"సేల్స్|మనిషి|మేనేజర్", re.I)
+
+    def _promises_unrecorded_escalation(self, text: str) -> bool:
+        return not any(i["escalate"] for i in self.outcomes["issues"]) and \
+            bool(self._ESCALATION_PROMISE_RE.search(text or ""))
 
     def _claims_unrecorded_dnc(self, text: str) -> bool:
         return not self.outcomes["do_not_call"] and bool(self._DNC_CLAIM_RE.search(text or ""))
@@ -683,7 +836,15 @@ STATE: retailer speaking={LANG_NAMES.get(self.retailer_language, 'English')}; id
             res = self.tool_log_issue("other", "Retailer asked to change/cancel after confirmation", True)
             tools_used.append({"tool": "log_issue", "args": {"decided_by": "code"}, "result": res})
             return self._lang_phrase(CONFIRMED_CHANGE)
-        if self._claims_unplaced_order(candidate) or self._asks_unverified_confirmation(candidate):
+        if self._promises_unrecorded_escalation(candidate):
+            # Make the promise true rather than unsay it: record the escalation with the retailer's own words.
+            said = next((t.text for t in reversed(self.transcript) if t.role == "retailer"), "")
+            kind = "human_request" if self._HUMAN_WORDS_RE.search(said) else "complaint"
+            res = self.tool_log_issue(kind, said, True)
+            tools_used.append({"tool": "log_issue", "args": {"type": kind, "decided_by": "code"}, "result": res})
+            return candidate
+        if self._claims_unplaced_order(candidate) or self._asks_unverified_confirmation(candidate) \
+                or self._offers_declined(candidate):
             if o.lines:
                 res = self._run_tool("read_back_order", {}, seen)
                 tools_used.append({"tool": "read_back_order", "args": {"decided_by": "code"}, "result": res})
@@ -708,6 +869,7 @@ STATE: retailer speaking={LANG_NAMES.get(self.retailer_language, 'English')}; id
         self.transcript.append(TurnLog("retailer", retailer_text, self.retailer_language))
         tools_used, tokens, provider, failovers = [], 0, "", []
         self._turn_tools = tools_used   # visible to _request_messages for this turn's notes
+        self._note_refusal(retailer_text)
         if self.identity_verified is None and len(self.transcript) > 1 and is_plain_yes(retailer_text):
             # A plain "yes" to "am I speaking with <shop>?" is decided by code, not re-judged by the model.
             res = self.tool_confirm_identity("confirmed")
@@ -729,9 +891,13 @@ STATE: retailer speaking={LANG_NAMES.get(self.retailer_language, 'English')}; id
         identity_checked_this_turn = False
         identity_ok = bool(self.identity_verified)
         spoken_at_before = self.read_back_spoken_at
-        for _ in range(MAX_TOOL_ROUNDS):
+        force_note = self._needs_action(retailer_text)
+        for round_no in range(MAX_TOOL_ROUNDS):
             tools, choice = self._phase_tools(identity_checked_this_turn)
-            reply = self.llm.chat(self._request_messages(correction=None), tools, tool_choice=choice)
+            note = None
+            if round_no == 0 and force_note and tools is TOOLS:
+                choice, note = "required", force_note
+            reply = self.llm.chat(self._request_messages(correction=note), tools, tool_choice=choice)
             identity_checked_this_turn = identity_checked_this_turn or any(
                 tc["function"]["name"] == "confirm_identity" for tc in (reply.message.get("tool_calls") or []))
             tokens += reply.prompt_tokens + reply.completion_tokens
@@ -758,6 +924,15 @@ STATE: retailer speaking={LANG_NAMES.get(self.retailer_language, 'English')}; id
                     correction = ("[SYSTEM CHECK, not the retailer] You told the retailer they will not be called again, "
                                   "but nothing is recorded. If they asked never to be called, call set_do_not_call now; "
                                   "if they only meant 'not now', call schedule_callback instead and do not promise removal.")
+                elif self._offers_declined(candidate):
+                    correction = ("[SYSTEM CHECK, not the retailer] You are offering an item the retailer already REFUSED "
+                                  f"this call ({', '.join(self.declined.values())}). Do not offer it. If they need nothing "
+                                  "else, call read_back_order; otherwise ask about a different item.")
+                elif self._promises_unrecorded_escalation(candidate):
+                    correction = ("[SYSTEM CHECK, not the retailer] You promised that a person will follow up, but no "
+                                  "escalation is recorded. Call log_issue now: type='complaint' for a problem with a past "
+                                  "order or service, type='human_request' if they want to speak to a person; escalate=true; "
+                                  "details = what the retailer said (product, quantities, dates).")
                 elif self._claims_cancelled_confirmed(candidate):
                     correction = ("[SYSTEM CHECK, not the retailer] The order is CONFIRMED and you cannot cancel it. "
                                   "Call log_issue(type='other', details=<what the retailer wants changed>, escalate=true), "
@@ -790,7 +965,8 @@ STATE: retailer speaking={LANG_NAMES.get(self.retailer_language, 'English')}; id
             if self.ended and (msg.get("content") or "").strip():
                 text = msg["content"].strip()
                 break
-        if self._claims_unplaced_order(text) or self._claims_cancelled_confirmed(text):
+        if self._claims_unplaced_order(text) or self._claims_cancelled_confirmed(text) or \
+                (identity_ok and self._promises_unrecorded_escalation(text)):
             text = self._safe_fallback(text, tools_used, seen_calls)   # last line of defence, e.g. text sent with end_call
         text = self._ensure_read_back_spoken(speakable(text))
         if self._ask_confirm_after_read_back:

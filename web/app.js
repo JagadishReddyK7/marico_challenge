@@ -68,6 +68,8 @@ async function selectRetailer(rid) {
 // ------------------------------------------------------------------ call lifecycle
 $("btnStart").onclick = async () => {
   if (!S.sel || S.call) return;
+  unlockAudio();   // inside the click: Chrome only lets a user gesture start audio
+  if ($("voiceEngine").value === "sarvam" && S.sarvam) ensureMic();   // ask for the mic up front
   setBusy(true); status("Dialling…");
   try {
     const st = await api("/api/calls", { method: "POST", body: JSON.stringify({ retailer_id: S.sel }) });
@@ -210,50 +212,77 @@ async function speak(text, lang) {
 }
 
 // ------------------------------------------------------------------ voice: input
-// Sarvam path: record with MediaRecorder; stop on ~1.2 s of silence after speech (simple energy VAD),
-// or when the mic button is clicked again; hard cap 25 s (Sarvam REST limit is 30 s).
-let rec = null, recStream = null, vadTimer = null, browserRec = null;
-$("btnMic").onclick = () => (S.recording ? stopRecording(false) : startRecording());
+// Sarvam path: record with MediaRecorder; auto-stop on ~1.2 s of silence after speech, or click the mic
+// again; hard cap 25 s (Sarvam REST limit is 30 s).
+// Fixes after the first voice test (mic "did not detect" voice, no STT request ever sent):
+//  1. ONE AudioContext, created and resumed inside the Start-call click. Chrome creates contexts outside a
+//     user gesture in "suspended" state, so hands-free auto-start measured pure silence.
+//  2. Adaptive threshold: noise floor from the first 300 ms, speech = 3x floor (min 0.01). A fixed level
+//     was too high for laptop mics with noise suppression.
+//  3. NEVER discard a recording because the level detector was unsure: send it, let STT decide.
+//  4. Live level meter, so a dead/wrong microphone is visible immediately.
+let rec = null, recStream = null, vadTimer = null, browserRec = null, audioCtx = null, analyser = null;
+$("btnMic").onclick = () => { unlockAudio(); S.recording ? stopRecording(false) : startRecording(); };
+
+function unlockAudio() {   // call from a click handler
+  audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+  if (audioCtx.state === "suspended") audioCtx.resume();
+}
+async function ensureMic() {
+  if (recStream && recStream.active) return true;
+  try {
+    recStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+  } catch (e) { status("Microphone blocked or missing: " + e.message, true); return false; }
+  unlockAudio();
+  analyser = audioCtx.createAnalyser(); analyser.fftSize = 2048;
+  audioCtx.createMediaStreamSource(recStream).connect(analyser);
+  const label = recStream.getAudioTracks()[0]?.label || "default microphone";
+  event(`Mic: ${label}`);
+  return true;
+}
+function micLevel() {
+  const buf = new Float32Array(analyser.fftSize);
+  analyser.getFloatTimeDomainData(buf);
+  let sum = 0; for (const x of buf) sum += x * x;
+  return Math.sqrt(sum / buf.length);   // RMS, 0..1
+}
 
 async function startRecording() {
   if (S.recording || !S.call || S.busy) return;
   stopAudio();   // barge-in: the retailer talking over the agent cuts the agent off
   const engine = $("voiceEngine").value;
   if (engine === "browser" || !S.sarvam) return startBrowserRec();
-  try {
-    recStream = recStream || await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
-  } catch (e) { status("Microphone blocked: " + e.message, true); return; }
+  if (!(await ensureMic())) return;
+  if (audioCtx.state === "suspended") await audioCtx.resume().catch(() => {});
   const chunks = [];
   rec = new MediaRecorder(recStream);
+  const started = Date.now();
   rec.ondataavailable = (e) => e.data.size && chunks.push(e.data);
   rec.onstop = async () => {
-    clearInterval(vadTimer);
+    clearInterval(vadTimer); $("micLevel").style.width = "0";
     const discard = rec._discard; rec = null;
     S.recording = false; $("btnMic").classList.remove("rec");
-    if (discard || !chunks.length) return;
-    const blob = new Blob(chunks, { type: chunks[0].type || "audio/webm" });
-    if (!rec_hadSpeech) { status("Didn't hear anything. Click the mic to try again."); return; }
-    await transcribeAndSend(blob);
+    if (discard || !chunks.length || Date.now() - started < 500) return;
+    await transcribeAndSend(new Blob(chunks, { type: chunks[0].type || "audio/webm" }));
   };
-  rec.start();
-  S.recording = true; $("btnMic").classList.add("rec"); status("Listening… (stops when you pause)");
-  startVAD();
+  rec.start(250);
+  S.recording = true; $("btnMic").classList.add("rec");
+  status(audioCtx.state === "running" ? "Listening… (stops when you pause, or click the mic)" : "Listening… click the mic when you finish");
+  startVAD(started);
 }
-let rec_hadSpeech = false;
-function startVAD() {
-  const ctx = new (window.AudioContext || window.webkitAudioContext)();
-  const an = ctx.createAnalyser(); an.fftSize = 1024;
-  ctx.createMediaStreamSource(recStream).connect(an);
-  const buf = new Uint8Array(an.fftSize);
-  const t0 = Date.now(); let lastVoice = Date.now(); rec_hadSpeech = false;
+function startVAD(t0) {
+  let floor = 0, n = 0, lastVoice = Date.now(), heard = false;
   vadTimer = setInterval(() => {
-    an.getByteTimeDomainData(buf);
-    let sum = 0; for (const x of buf) sum += (x - 128) ** 2;
-    const rms = Math.sqrt(sum / buf.length);
-    if (rms > 6) { lastVoice = Date.now(); rec_hadSpeech = true; }
-    const silentFor = Date.now() - lastVoice, total = Date.now() - t0;
-    if ((rec_hadSpeech && silentFor > 1200) || total > 25000 || (!rec_hadSpeech && total > 10000)) {
-      clearInterval(vadTimer); ctx.close(); if (rec && rec.state === "recording") rec.stop();
+    const rms = micLevel(), total = Date.now() - t0;
+    $("micLevel").style.width = Math.min(100, rms * 600) + "%";
+    if (total < 300) { floor += rms; n++; return; }          // calibrate on room noise
+    const thr = Math.max(0.01, (floor / Math.max(n, 1)) * 3);
+    if (rms > thr) { lastVoice = Date.now(); heard = true; }
+    const silentFor = Date.now() - lastVoice;
+    // Auto-stop only if the context is really measuring; otherwise the user clicks the mic to stop.
+    const measuring = audioCtx.state === "running";
+    if ((measuring && heard && silentFor > 1200) || total > 25000 || (measuring && !heard && total > 12000)) {
+      clearInterval(vadTimer); if (rec && rec.state === "recording") rec.stop();
     }
   }, 100);
 }

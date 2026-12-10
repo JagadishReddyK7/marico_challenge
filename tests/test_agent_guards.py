@@ -358,3 +358,125 @@ def test_hangup_after_wrong_person_records_wrong_person(store):
     c.transcript += [TurnLog("retailer", "Hello?"), TurnLog("agent", "?"), TurnLog("retailer", "galat number")]
     c.tool_confirm_identity("wrong_person")
     assert c.hangup()["outcome"]["outcome"] == "wrong_person"
+
+
+# ---- regressions from suite run qwen-fix2 (10 Dec, 01:00) ---------------------------
+@pytest.mark.parametrize("said,reply,kind", [
+    ("Pichli baar Saffola Gold 9 ke badle 5 hi aaye!", "मैं माफ़ी माँगता हूँ। हमारे ज़िम्मेदार अधिकारी इस बात का हल करेंगे।", "complaint"),
+    ("mujhe apne regular salesman se baat karni hai", "जी, हमारा सेल्समैन जल्द ही आपसे बात करेगा।", "human_request"),
+])
+def test_promised_follow_up_is_always_recorded(store, said, reply, kind):
+    """Observed CS06/CS10: a human follow-up promised, nothing logged. The model ignores the
+    correction here too, so code records the escalation itself."""
+    c = _call_with_order(store, [{"role": "assistant", "content": reply}] * 2)
+    c.respond(said)
+    assert any(i["type"] == kind and i["escalate"] for i in c.outcomes["issues"])
+
+
+# ---- regressions from the candidate's first VOICE test (10 Dec, 01:40) -------------
+from marico_agent.agent import has_quantity
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("5 unnay inko 10 kavali", True), ("Saffola Gold 5 litre ఎంత ఉంది?", False), ("total Rs 1,680. Confirm?", False),
+    ("Parachute 200 ml 15 pieces", True), ("call me at 5 pm", False), ("ఈసారి 12 పంపమంటారా?", True),
+])
+def test_has_quantity(text, expected):
+    assert has_quantity(text) is expected
+
+
+def test_quantity_reply_forces_a_tool_call(store):
+    """Observed: '5 unnay inko 10 kavali' -> 'సరే అండీ', nothing entered. First round must be a tool call."""
+    seen = []
+
+    class Spy(FakeLLM):
+        def chat(self, messages, tools=None, temperature=0.3, tool_choice="auto"):
+            seen.append(tool_choice)
+            return super().chat(messages, tools, temperature)
+    c = _call_with_order(store, [])
+    c.llm = Spy([_tc("record_shelf_stock", '{"sku": "P007", "quantity": 5}'),
+                 _tc("set_item", '{"sku": "P007", "quantity": 10, "unit": "piece"}', i="y"),
+                 {"role": "assistant", "content": "సరే అండీ, 10."}])
+    turn = c.respond("5 unnay inko 10 kavali")
+    assert seen[0] == "required" and c.order.lines["P007"] == 10
+    assert turn.tools[0]["result"]["on_hand"] == 5 and "suggested_qty" in turn.tools[0]["result"]
+
+
+def test_no_forced_tool_for_pack_size_only(store):
+    seen = []
+
+    class Spy(FakeLLM):
+        def chat(self, messages, tools=None, temperature=0.3, tool_choice="auto"):
+            seen.append(tool_choice)
+            return super().chat(messages, tools, temperature)
+    c = _call_with_order(store, [])
+    c.llm = Spy([{"role": "assistant", "content": "Sare andi"}])
+    c.respond("Saffola Gold 5 litre bagane amudu avuthundi")
+    assert seen[0] == "auto"
+
+
+def test_thats_all_forces_read_back(store):
+    """Observed: 'inka emi vaddu' ignored, the agent kept offering the next SKU."""
+    c = _call_with_order(store, [_tc("read_back_order"), {"role": "assistant", "content": "ఆర్డర్ కన్ఫర్మ్ చేయమంటారా?"}])
+    turn = c.respond("inka emi vaddu")
+    assert turn.tools[0]["tool"] == "read_back_order" and "Saffola Gold 5 litre x 12" in turn.text
+
+
+# ---- regressions from the candidate's Telugu VOICE call (10 Dec, 02:10) ------------
+@pytest.mark.parametrize("text,expected", [
+    ("లేదండి, ఒకటి తక్కువ పంపించండి.", True), ("ek aur bhejo", True), ("two more please", True),
+    ("haan kar do", False), ("వద్దండి, అవసరం లేదు.", False),
+])
+def test_quantity_words(text, expected):
+    assert has_quantity(text) is expected
+
+
+def _offered(c, text):
+    c.transcript.append(TurnLog("agent", text))
+
+
+def test_refusal_is_remembered_and_blocks_reoffer(store):
+    """Observed: Hair Gel refused, re-offered with another number, then a Set Wet trial pitched."""
+    c = _call_with_order(store, [])
+    c.order.remove_line("P014")                        # Hair Gel not in the order
+    _offered(c, "Set Wet Hair Gel 250 g గతసారి 15 తీసుకున్నారు, ఈసారి 8 పంపమంటారా అండి?")
+    reoffer = {"role": "assistant", "content": "సరే. Set Wet Hair Gel 250 g 5 పంపమంటారా?"}
+    c.llm = FakeLLM([reoffer, reoffer])                 # model insists, ignores the correction too
+    turn = c.respond("వద్దండి, అవసరం లేదు.")
+    assert "P014" in c.declined
+    assert "Hair Gel" not in turn.text and "Saffola Gold 5 litre x 12" in turn.text   # code moved to the read-back
+    assert c.brief.cross_sell.label.startswith("Set Wet") and not c._cross_sell_allowed()   # same-brand pitch blocked
+
+
+def test_no_stock_is_not_a_refusal(store):
+    c = _call_with_order(store, [{"role": "assistant", "content": "12 pampamantara?"}])
+    c.order.remove_line("P014")
+    _offered(c, "Set Wet Hair Gel 250 g మీ దగ్గర ఎంత ఉంది?")
+    c.respond("ఆ లేదండి, స్టాక్ అయిపోయింది.")
+    assert not c.declined
+
+
+def test_tool_argument_aliases_accepted(store):
+    c = _call_with_order(store, [])
+    r = c._run_tool("set_item", {"item": "Livon Serum 50 ml", "quantity": 9}, set())
+    assert r["ok"] and c.order.lines["P013"] == 9
+
+
+def test_less_cannot_be_added(store):
+    """Observed: 'ఒకటి తక్కువ పంపించండి' -> set_item(1, mode=add) turned 9 into 10."""
+    c = _call_with_order(store, [])
+    c.transcript.append(TurnLog("retailer", "లేదండి, ఒకటి తక్కువ పంపించండి"))
+    assert c.tool_set_item(quantity=1, sku="P007", mode="add")["code"] == "DIRECTION_MISMATCH"
+    assert c.tool_set_item(quantity=11, sku="P007", mode="set")["ok"] and c.order.lines["P007"] == 11
+
+
+def test_unknown_tool_args_are_dropped(store):
+    c = _call_with_order(store, [])
+    r = c._run_tool("record_shelf_stock", {"sku": "P007", "quantity": 2, "unit": "piece"}, set())
+    assert r["ok"] and r["on_hand"] == 2
+
+
+def test_observed_misspellings_fixed_before_tts():
+    assert speakable("మీ ఆరడర్ లో Saffola, మొతం Rs 8,200. ఆరడర్ కనెరమ్ చేయమంటారా?") == \
+        "మీ ఆర్డర్ లో Saffola, మొత్తం Rs 8,200. ఆర్డర్ కన్ఫర్మ్ చేయమంటారా?"
+    assert speakable("ऑर्डर कनफरम कर दूँ?") == "ऑर्डर कन्फर्म कर दूँ?"

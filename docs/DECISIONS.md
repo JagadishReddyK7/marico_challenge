@@ -167,3 +167,30 @@ Same 9 scenarios (CS01, 03, 04, 05, 07, 13, 17, T1, H2), one run each, with a si
 | "english lo matladandi", then romanised Telugu flipped it back | An explicit language request locks the language until the next explicit request |
 | Competitor scheme mentioned, not logged (CS19) | A competitor or scheme word in the retailer's line adds a note to log it as market insight |
 | Wrong-person call ended without `end_call` → "dropped" | `hangup()` infers `wrong_person` / `no_order` from code state |
+
+### D22. Quantity replies force a tool call; shelf stock is a first-class input; "that's all" forces the read-back
+- **Observed (candidate's voice test, 01:40):** The agent asked how much Saffola Gold was on the shelf. The retailer answered "5 unnay inko 10 kavali" (5 left, need 10 more). The agent said "సరే అండీ" and moved to the next item, and nothing was entered. In a replay, "inka emi vaddu" (nothing more) was ignored and the agent kept offering items.
+- **Decision:**
+  1. If the retailer's reply contains a real quantity, the first model round of that turn is `tool_choice=required`. This includes a plain yes to a quantity the agent proposed. Pack sizes ("5 litre"), prices ("Rs 1,680") and times ("5 pm") are removed before the check.
+  2. A new tool, `record_shelf_stock`, gives the model a correct action when the number is what the retailer *has* rather than wants. Code recomputes the suggestion with the same order-up-to policy, using the **actual** shelf count instead of our estimate (last quantity − daily rate × days since).
+  3. A "that's all" phrase ("bas", "itna hi", "inka emi vaddu", "అంతే", "that's all"), with lines in the order, forces `read_back_order`.
+- **Why forced and not prompted:** The live order was already shown every turn, and the model still answered in words only. The model keeps the judgement (which tool, which quantity). Code only removes the option of not acting.
+- **Rejected:** Code parsing the quantity itself. "5 unnay inko 10 kavali" contains both stock and order quantities, and telling them apart is language understanding, the model's job.
+- **Verified live (qwen):** record_shelf_stock(5) → set_item(10) → read-back on "inka emi vaddu" → confirmed on "haa confirm". 108 unit tests pass.
+- **Cost:** One extra model round on turns with numbers (~1 s).
+- **Bonus:** Reported shelf stock is saved with the call, a direct demand-sensing signal for the sales team.
+
+### D23. Refusals are remembered by code; fixes from the first full Telugu VOICE call (10 Dec, 02:10)
+**Context:** The first end-to-end voice call (mic → Sarvam STT → agent → Sarvam TTS) worked, and the order was confirmed. The candidate (a native Telugu speaker) reported a pushy experience.
+
+| Observed | Root cause | Fix |
+|---|---|---|
+| Hair Gel refused ("వద్దండి"), offered again with another number; then a Set Wet trial pitched | Refusals lived only in the model's memory | Code records a refusal against the product the agent's last sentence offered. Every turn lists the refused items ("never offer again"). The cross-sell is dropped if its brand was refused. If the model re-offers anyway: forced correction, then code moves to the read-back |
+| Livon asked **again** after "ఒకటి తక్కువ" | "One less" has no digit, so no forced tool call, so the change was only *said* | Number words and change words (ఒకటి, తక్కువ, ek, kam, less, more…) count as quantities (D22 trigger) |
+| "ఒకటి తక్కువ" → `set_item(1, mode=add)`: 9 became 10 | Model misread the direction | `set_item` refuses `add` when the retailer's words say *less* (DIRECTION_MISMATCH) |
+| "ఆరడర్ కనెరమ్", "మొతం" heard in the voice | qwen's Telugu spelling | A short list of *observed* misspellings (Telugu, Hindi) corrected before TTS |
+| Some turns at 3–7 s | Model used argument names the tools don't have (`item`, `product`, `unit`), and each error cost a round | Known aliases are mapped; unknown arguments are dropped |
+| Code read-back said "Order: … Total …" in English mid-Telugu | Fixed English labels | Labels localised (మీ ఆర్డర్ / మొత్తం, आपका ऑर्डर / कुल) |
+
+- **Not a refusal:** "స్టాక్ లేదు" (no stock) means they *need* it, so "ledu/లేదు" is deliberately not a refusal word. This has a test.
+- **Known weakness:** The refused item is identified from the agent's last sentence. If that sentence names two products, nothing is recorded, and the model's own judgement remains.

@@ -98,6 +98,28 @@ def replenishment_plan(store: DataStore, retailer_id: str) -> list[SkuInsight]:
     return out
 
 
+def suggest_for_shelf_stock(store: DataStore, retailer_id: str, sku: str, on_hand: int) -> dict:
+    """Same order-up-to policy as replenishment_plan, but with the retailer's ACTUAL shelf count
+    instead of our estimate (last_qty - daily_rate x days_since). Real data beats the estimate."""
+    r = store.get_retailer(retailer_id)
+    p = store.products[sku]
+    h = next((x for x in store.history_for(retailer_id) if x.sku == sku), None)
+    stock = store.stock_for(retailer_id, sku)
+    avail = stock.available if stock else 0
+    if h is None:   # never bought: no sales rate to project from
+        return {"sku": sku, "on_hand": on_hand, "suggested_qty": None, "stock_available": avail,
+                "reason": "no purchase history for this item: ask how many they want"}
+    cycle = r.purchase_frequency_days
+    d = _daily(h.avg_monthly)
+    horizon = cycle + config.DELIVERY_LEAD_DAYS + config.SAFETY_FRACTION * cycle
+    needed = max(0, math.ceil(d * horizon - on_hand))
+    if needed:
+        needed = max(needed, p.moq)
+    return {"sku": sku, "on_hand": on_hand, "covers_days": round(on_hand / d, 1),
+            "suggested_qty": min(needed, avail), "needed_qty": needed, "stock_available": avail,
+            "reason": f"sells ~{h.avg_monthly}/month; {on_hand} on shelf; {needed} covers the {cycle}-day cycle + buffer"}
+
+
 def alternatives(store: DataStore, retailer_id: str, sku: str, limit: int = 2) -> list[Product]:
     """In-stock substitutes, closest first: same product in another pack -> same brand and
     category -> same category (Marico brands only, so a substitute is still a Marico sale)."""
