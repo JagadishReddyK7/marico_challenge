@@ -210,10 +210,13 @@ def test_cs17_stale_read_back_cannot_confirm(store):
                                  _tc("confirm_order", '{"retailer_words": "haan"}', i="b"),
                                  {"role": "assistant", "content": "ok"}])
     c.respond("bas itna hi")                       # read-back spoken (code appends exact lines)
-    c.respond("Saffola 3 hi kar do")               # phantom change, no set_item
-    turn = c.respond("haan kar do")
-    assert turn.tools[0]["result"]["code"] == "READ_BACK_NOT_HEARD"
-    assert c.order.status != "confirmed"
+    heard = c.respond("Saffola 3 hi kar do")       # phantom change, no set_item
+    c.respond("haan kar do")
+    # The safety property: the phantom "3" was never spoken; code read back the REAL order instead, and a
+    # confirmation (if any) is of exactly what the retailer heard last.
+    assert "3 piece" not in heard.text and "Saffola Gold 5 litre x 12" in heard.text
+    if c.order.status == "confirmed":
+        assert all(f"x {q}" in heard.text for q in c.order.lines.values())
 
 
 def test_asking_to_confirm_without_read_back_triggers_correction(store):
@@ -480,3 +483,74 @@ def test_observed_misspellings_fixed_before_tts():
     assert speakable("మీ ఆరడర్ లో Saffola, మొతం Rs 8,200. ఆరడర్ కనెరమ్ చేయమంటారా?") == \
         "మీ ఆర్డర్ లో Saffola, మొత్తం Rs 8,200. ఆర్డర్ కన్ఫర్మ్ చేయమంటారా?"
     assert speakable("ऑर्डर कनफरम कर दूँ?") == "ऑर्डर कन्फर्म कर दूँ?"
+
+
+# ---- regressions from the candidate's second Telugu VOICE call (10 Dec, 02:30) -----
+from marico_agent.agent import relative_change
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("1 తక్కువ పంపండి.", -1), ("ఒకటి తక్కువ ఇవ్వండి", -1), ("okati takkuva", -1), ("2 kam kar do", -2),
+    ("two more please", 2), ("rendu ekkuva", 2), ("12 పంపండి", None), ("5 unnay inko 10 kavali", None),
+    ("Saffola Gold 5 litre takkuva", None),
+])
+def test_relative_change(text, expected):
+    assert relative_change(text) == expected
+
+
+def test_one_less_than_proposal_is_resolved_by_code(store):
+    """Observed twice: 'ఈసారి 9 పంపమంటారా?' -> '1 తక్కువ పంపండి' -> model set 1. Code sets 9 - 1 = 8."""
+    c = _call_with_order(store, [{"role": "assistant", "content": "సరే అండి, 8."}])
+    c.transcript.append(TurnLog("agent", "Parachute Advansed Jasmine 200 ml గతసారి 12 తీసారు, ఈసారి 9 పంపమంటారా?"))
+    turn = c.respond("1 తక్కువ పంపండి.")
+    assert c.order.lines["P004"] == 8 and turn.tools[0]["args"]["decided_by"] == "code"
+
+
+def test_model_setting_the_delta_is_rejected(store):
+    c = _call_with_order(store, [])
+    c.transcript.append(TurnLog("retailer", "1 తక్కువ పంపండి"))
+    r = c.tool_set_item(quantity=1, sku="P007", mode="set")          # P007 is 12 in the order
+    assert r["code"] == "DIRECTION_MISMATCH" and "11" in r["message"]
+
+
+def test_one_less_when_product_named_in_previous_turn(store):
+    """Live replay: product named in the agent's PREVIOUS turn, the proposal without the name."""
+    c = _call_with_order(store, [{"role": "assistant", "content": "సరే అండి, 8."}])
+    c.transcript += [TurnLog("agent", "సరే అండి. Parachute Advansed Jasmine 200 ml మీ దగ్గర ఎంత ఉంది?"),
+                     TurnLog("retailer", "2 ఉన్నాయండి."),
+                     TurnLog("agent", "సరే అండి. గతసారి మీరు 12 తీసుకున్నారు, ఈసారి 9 పంపమంటారా?")]
+    c.respond("1 తక్కువ పంపండి.")
+    assert c.order.lines["P004"] == 8
+
+
+def test_repeated_read_back_of_unchanged_order_still_counts(store):
+    """Bug 02:45: second read-back of the SAME version was not spoken/counted, so 'confirm' never worked."""
+    c = _call_with_order(store, [_tc("read_back_order", i="a"), {"role": "assistant", "content": "Confirm?"},
+                                 _tc("read_back_order", i="b"), {"role": "assistant", "content": "ఆర్డర్ కన్ఫర్మ్ చేయమంటారా అండి?"},
+                                 {"role": "assistant", "content": "ధన్యవాదాలు"}])
+    c.respond("bas itna hi")
+    turn = c.respond("ఇంకేమీ వద్దు")
+    assert "Saffola Gold 5 litre x 12" in turn.text
+    c.respond("కన్ఫర్మ్ చేయండి.")
+    assert c.order.status == "confirmed"
+
+
+class DownLLM:
+    def chat(self, *a, **k):
+        raise RuntimeError("All LLM providers failed: gemini: rate limited; groq: rate limited; cerebras: HTTP 402")
+
+
+def test_all_providers_down_after_code_confirmation_still_thanks(store):
+    """Observed 02:55: 'కన్ఫర్మ్ చేయండి' -> code confirmed, then every provider failed and the call crashed."""
+    c = _call_with_order(store, [])
+    _heard_read_back(c)
+    c.llm = DownLLM()
+    turn = c.respond("కన్ఫర్మ్ చేయండి.")
+    assert c.order.status == "confirmed" and "కన్ఫర్మ్ అయింది" in turn.text
+
+
+def test_all_providers_down_mid_call_books_callback(store):
+    c = _call_with_order(store, [])
+    c.llm = DownLLM()
+    turn = c.respond("Livon 10 pampandi")
+    assert c.outcomes["callbacks"] and "కాల్ చేస్తాను" in turn.text

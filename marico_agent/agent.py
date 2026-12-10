@@ -118,6 +118,12 @@ PHRASEBOOK = {
 
 
 READ_BACK_WORDS = {"Hindi": ("आपका ऑर्डर:", "कुल"), "Telugu": ("మీ ఆర్డర్:", "మొత్తం"), "English": ("Your order:", "Total")}
+CONFIRMED_THANKS = {"Hindi": "धन्यवाद जी, आपका ऑर्डर कन्फर्म हो गया है।",
+                    "Telugu": "ధన్యవాదాలు అండి, మీ ఆర్డర్ కన్ఫర్మ్ అయింది.",
+                    "English": "Thank you, your order is confirmed."}
+OUTAGE_LINE = {"Hindi": "माफ़ कीजिए जी, अभी तकनीकी दिक्कत है। मैं थोड़ी देर में आपको दोबारा कॉल करूँगा।",
+               "Telugu": "క్షమించండి అండి, ఇప్పుడు సాంకేతిక సమస్య ఉంది. కొద్దిసేపట్లో మళ్ళీ కాల్ చేస్తాను.",
+               "English": "Sorry, we have a technical problem right now. I will call you back shortly."}
 CONFIRM_QUESTION = {   # appended by code when it forces a read-back itself
     "Hindi": "ऑर्डर कन्फर्म कर दूँ?",
     "Telugu": "ఆర్డర్ కన్ఫర్మ్ చేయమంటారా అండి?",
@@ -186,6 +192,29 @@ def has_quantity(text: str) -> bool:
 
 
 _DECREASE = re.compile(r"\b(less|kam|takkuva|minus|reduce|ghata|ghatao)\b|कम|घटा|తక్కువ|తగ్గించ", re.I)
+
+# Relative changes to a PROPOSED quantity, resolved by code (D24). Observed twice in the candidate's voice
+# call: "1 తక్కువ పంపండి" after "ఈసారి 9 పంపమంటారా?" -> the model set 1 instead of 8.
+_NUM_WORDS = {"one": 1, "ek": 1, "okati": 1, "ఒకటి": 1, "ఒక్కటి": 1, "एक": 1, "two": 2, "rendu": 2, "రెండు": 2, "दो": 2,
+              "three": 3, "teen": 3, "moodu": 3, "mudu": 3, "మూడు": 3, "तीन": 3, "four": 4, "char": 4, "chaar": 4,
+              "nalugu": 4, "నాలుగు": 4, "चार": 4, "five": 5, "paanch": 5, "panch": 5, "aidu": 5, "ఐదు": 5, "पांच": 5,
+              "पाँच": 5}
+_INCREASE = re.compile(r"\b(more|extra|zyada|jyada|ekkuva)\b|ज़्यादा|ज्यादा|ఎక్కువ", re.I)
+
+
+def relative_change(text: str) -> int | None:
+    """'1 takkuva' -> -1, 'two more' -> +2, 'ఒకటి తక్కువ' -> -1. None if not a relative change."""
+    t = _SIZE_OR_PRICE.sub(" ", text or "")
+    down, up = bool(_DECREASE.search(t)), bool(_INCREASE.search(t))
+    if down == up:
+        return None
+    m = re.search(r"\d+", t)
+    n = int(m.group()) if m else next((v for w, v in _NUM_WORDS.items()
+                                        if re.search(rf"(?<!\w){re.escape(w)}(?!\w)", t, re.I)), None)
+    if not n:
+        return None
+    return -n if down else n
+
 
 # A refusal of the item just offered (D23). "ledu/లేదు" is NOT here: "stock ledu" means they NEED it.
 _REFUSAL = re.compile(r"\b(vaddu|vaddandi|oddu|odhu|odu|nahi chahiye|nahin chahiye|mat bhejo|no thanks|not needed|"
@@ -338,6 +367,7 @@ class Call:
         self.ended = False
         self.ended_by = None
         self._ask_confirm_after_read_back = False
+        self._read_back_this_turn = False
         self._turn_tools: list = []
         self.declined: dict[str, str] = {}   # sku -> label: refused this call, never offered again (D23)
         self.language_locked = False   # set by an explicit "talk in X" request (see respond)
@@ -474,7 +504,8 @@ STATE: retailer speaking={LANG_NAMES.get(self.retailer_language, 'English')}; id
         return {"ok": res.status != "not_found", "status": res.status, "note": res.note, "products": items}
 
     def tool_set_item(self, quantity: float, unit: str = "piece", sku: str | None = None,
-                      product_query: str | None = None, mode: str = "set", confirm_unusual: bool = False) -> dict:
+                      product_query: str | None = None, mode: str = "set", confirm_unusual: bool = False,
+                      relative_ok: bool = False) -> dict:
         if (g := self._guard_identity()):
             return g
         said = next((t.text for t in reversed(self.transcript) if t.role == "retailer"), "")
@@ -486,6 +517,15 @@ STATE: retailer speaking={LANG_NAMES.get(self.retailer_language, 'English')}; id
         s, err = self._resolve_sku(sku, product_query)
         if err:
             return err
+        delta = relative_change(said)
+        prop = self._proposed_quantity()
+        ref = self.order.lines.get(s) or (prop[1] if prop and prop[0] == s else None)
+        if not relative_ok and mode == "set" and delta and delta < 0 and ref and int(quantity) == abs(delta) \
+                and ref > abs(delta):
+            # Observed: "1 తక్కువ" -> set_item(quantity=1). The retailer meant the reference minus 1.
+            return {"ok": False, "code": "DIRECTION_MISMATCH",
+                    "message": f"The retailer asked for {abs(delta)} LESS. Set the FINAL quantity: "
+                               f"{ref} - {abs(delta)} = {ref - abs(delta)}."}
         q = to_selling_units(self.store.products[s], quantity, unit)
         if not q.ok:
             return {"ok": False, "code": q.code, "message": q.message, "sku": s}
@@ -508,6 +548,7 @@ STATE: retailer speaking={LANG_NAMES.get(self.retailer_language, 'English')}; id
         res = self.order.read_back()
         if not res.ok:
             return res.as_dict()
+        self._read_back_this_turn = True   # the lines MUST be spoken in this turn's reply
         return {"ok": True, "version": res.data["version"], "lines": self._line_texts(),
                 "total": f"Rs {self.order.total():,.0f}",
                 "instruction": "SAY every line with its quantity and the total, then ask for confirmation. Wait for the reply."}
@@ -522,15 +563,22 @@ STATE: retailer speaking={LANG_NAMES.get(self.retailer_language, 'English')}; id
         the spoken text does not name every line's brand and quantity, append the exact
         list from code. The retailer always hears exactly what will be confirmed."""
         o = self.order
-        if o.read_back_version != o.version or self.read_back_spoken_version == o.version or not o.lines:
+        # Pending = read_back_order was called THIS turn for the current version. (Bug fixed 02:45: the old
+        # condition skipped a repeated read-back of an unchanged order, so the turn did not count as a
+        # read-back, D19 invalidated the earlier one, and "confirm" could never be honoured.)
+        if not (self._read_back_this_turn and o.read_back_version == o.version and o.lines):
             return text
         low = text.lower()
         P = self.store.products
         complete = all(P[s].brand.lower() in low and re.search(rf"(?<!\d){q}(?!\d)", text) for s, q in o.lines.items())
         if not complete:
+            # Lines go BEFORE the confirmation question, so the retailer's "yes" answers the question that
+            # follows the order they just heard (and D20's "last sentence is the question" check holds).
             lbl, tot = self._lang_phrase(READ_BACK_WORDS)
-            text = (text + " " if text else "") + f"{lbl} " + "; ".join(self._line_texts()) + \
-                   f". {tot} Rs {o.total():,.0f}."
+            parts = re.split(r"(?<=[.।!?])\s+", text.strip()) if text.strip() else []
+            question = parts.pop() if parts and self._ASK_CONFIRM_RE.search(parts[-1]) else self._lang_phrase(CONFIRM_QUESTION)
+            lines = f"{lbl} " + "; ".join(self._line_texts()) + f". {tot} Rs {o.total():,.0f}."
+            text = " ".join(parts + [lines, question])
         self.read_back_spoken_version = o.version
         self.read_back_spoken_at = len(self.transcript) + 1    # index after this agent turn is appended
         return text
@@ -722,7 +770,7 @@ STATE: retailer speaking={LANG_NAMES.get(self.retailer_language, 'English')}; id
         o = self.order
         if o.status != "draft" or not self._ASK_CONFIRM_RE.search(text or ""):
             return False
-        will_speak_read_back = bool(o.lines) and o.read_back_version == o.version             and self.read_back_spoken_version != o.version
+        will_speak_read_back = bool(o.lines) and o.read_back_version == o.version and self._read_back_this_turn
         return not will_speak_read_back
 
     def _claims_unplaced_order(self, text: str) -> bool:
@@ -730,14 +778,20 @@ STATE: retailer speaking={LANG_NAMES.get(self.retailer_language, 'English')}; id
             self._CLAIM_RE.search(text or "") or self._CLAIM_VERB_RE.search(text or ""))
 
     def _offered_sku(self) -> str | None:
-        """The single product the agent's LAST sentence asked about (brands stay in Latin script, D16)."""
-        last = next((t.text for t in reversed(self.transcript) if t.role == "agent"), "")
-        final = re.split(r"(?<=[.।!?])\s+", last.strip())[-1] if last.strip() else ""
-        low = final.lower()
-        hits = [p.sku for p in self.store.products.values() if f"{p.name} {p.pack_size}".lower() in low]
-        if not hits:
-            hits = [p.sku for p in self.store.products.values() if p.name.lower() in low]
-        return hits[0] if len(set(hits)) == 1 else None
+        """The product the agent is currently talking about: the most recently mentioned product in its
+        last two turns (observed: "Parachute ... how many on the shelf?" then "this time 9?" without the name).
+        Brands stay in Latin script (D16), so labels match literally. Longest label wins at a position."""
+        agent_turns = [t.text for t in self.transcript if t.role == "agent"][-2:]
+        text = " ".join(agent_turns).lower()
+        best, best_pos = None, -1
+        for p in self.store.products.values():
+            for needle in (f"{p.name} {p.pack_size}".lower(), p.name.lower()):
+                pos = text.rfind(needle)
+                if pos > best_pos or (pos == best_pos and pos >= 0 and best and len(p.name) > len(self.store.products[best].name)):
+                    best, best_pos = p.sku, pos
+                if pos >= 0:
+                    break
+        return best if best_pos >= 0 else None
 
     def _note_refusal(self, retailer_text: str):
         if self.identity_verified and _REFUSAL.search(retailer_text) and not has_quantity(retailer_text) \
@@ -759,6 +813,34 @@ STATE: retailer speaking={LANG_NAMES.get(self.retailer_language, 'English')}; id
             return False
         declined_brands = {self.store.products[s].brand for s in self.declined}
         return cs.sku not in self.declined and self.store.products[cs.sku].brand not in declined_brands
+
+    def _proposed_quantity(self) -> tuple[str, int] | None:
+        """(sku, qty) if the agent's last sentence proposed a quantity for exactly one product.
+        The proposal is the LAST number ("last time 12, this time 9?" -> 9), sizes and prices removed."""
+        sku = self._offered_sku()
+        if not sku:
+            return None
+        last = next((t.text for t in reversed(self.transcript) if t.role == "agent"), "")
+        final = re.split(r"(?<=[.।!?])\s+", last.strip())[-1]
+        nums = re.findall(r"\d+", _SIZE_OR_PRICE.sub(" ", final))
+        return (sku, int(nums[-1])) if nums and "?" in final else None
+
+    def _apply_relative_change(self, retailer_text: str, tools_used: list) -> str | None:
+        if not self.identity_verified or self.order.status != "draft":
+            return None
+        delta, prop = relative_change(retailer_text), self._proposed_quantity()
+        if delta is None or prop is None or prop[1] + delta <= 0:
+            return None
+        sku, base = prop
+        res = self.tool_set_item(quantity=base + delta, sku=sku, mode="set", relative_ok=True)
+        tools_used.append({"tool": "set_item", "args": {"sku": sku, "quantity": base + delta, "decided_by": "code",
+                                                        "from": f"{base} {'+' if delta > 0 else '-'} {abs(delta)}"},
+                           "result": res})
+        if not res.get("ok"):
+            return None
+        return (f"[SYSTEM: the retailer asked for {abs(delta)} {'more' if delta > 0 else 'less'} than the {base} you "
+                f"proposed, so the system has set {self.store.products[sku].label} to {base + delta}. Tell them "
+                f"{base + delta} briefly, do NOT call set_item for it again, and continue.]")
 
     def _needs_action(self, retailer_text: str) -> str | None:
         """D22. Observed (candidate's voice test): "5 unnay inko 10 kavali" -> agent said "సరే అండీ" and
@@ -846,12 +928,22 @@ STATE: retailer speaking={LANG_NAMES.get(self.retailer_language, 'English')}; id
         if self._claims_unplaced_order(candidate) or self._asks_unverified_confirmation(candidate) \
                 or self._offers_declined(candidate):
             if o.lines:
-                res = self._run_tool("read_back_order", {}, seen)
-                tools_used.append({"tool": "read_back_order", "args": {"decided_by": "code"}, "result": res})
-                self._ask_confirm_after_read_back = True   # question goes AFTER the lines code appends
+                if not self._read_back_this_turn:
+                    res = self._run_tool("read_back_order", {}, seen)
+                    tools_used.append({"tool": "read_back_order", "args": {"decided_by": "code"}, "result": res})
                 return ""
             return self._lang_phrase(REPEAT_PLEASE)
         return candidate
+
+    def _outage_line(self, tools_used: list) -> str:
+        """No model available (observed 10 Dec 02:55: Gemini and Groq rate-limited, Cerebras 402).
+        If the order is confirmed, say so (true: code confirmed it). Otherwise apologise, book a callback."""
+        if self.order.status == "confirmed":
+            return self._lang_phrase(CONFIRMED_THANKS)
+        if not self.ended and self.identity_verified is not False:
+            res = self.tool_schedule_callback("system issue during call", "")
+            tools_used.append({"tool": "schedule_callback", "args": {"decided_by": "code"}, "result": res})
+        return self._lang_phrase(OUTAGE_LINE)
 
     def respond(self, retailer_text: str) -> TurnLog:
         if self.ended:
@@ -869,6 +961,7 @@ STATE: retailer speaking={LANG_NAMES.get(self.retailer_language, 'English')}; id
         self.transcript.append(TurnLog("retailer", retailer_text, self.retailer_language))
         tools_used, tokens, provider, failovers = [], 0, "", []
         self._turn_tools = tools_used   # visible to _request_messages for this turn's notes
+        self._read_back_this_turn = False
         self._note_refusal(retailer_text)
         if self.identity_verified is None and len(self.transcript) > 1 and is_plain_yes(retailer_text):
             # A plain "yes" to "am I speaking with <shop>?" is decided by code, not re-judged by the model.
@@ -891,87 +984,91 @@ STATE: retailer speaking={LANG_NAMES.get(self.retailer_language, 'English')}; id
         identity_checked_this_turn = False
         identity_ok = bool(self.identity_verified)
         spoken_at_before = self.read_back_spoken_at
-        force_note = self._needs_action(retailer_text)
-        for round_no in range(MAX_TOOL_ROUNDS):
-            tools, choice = self._phase_tools(identity_checked_this_turn)
-            note = None
-            if round_no == 0 and force_note and tools is TOOLS:
-                choice, note = "required", force_note
-            reply = self.llm.chat(self._request_messages(correction=note), tools, tool_choice=choice)
-            identity_checked_this_turn = identity_checked_this_turn or any(
-                tc["function"]["name"] == "confirm_identity" for tc in (reply.message.get("tool_calls") or []))
-            tokens += reply.prompt_tokens + reply.completion_tokens
-            provider = reply.provider
-            failovers += reply.failovers
-            msg = reply.message
-            calls = msg.get("tool_calls") or []
-            if not calls:
-                candidate = (msg.get("content") or "").strip()
-                correction = None
-                if self._claims_unplaced_order(candidate):
-                    # Guard: never let the agent say "order placed" when code says it isn't.
-                    correction = ("[SYSTEM CHECK, not the retailer] You were about to say the order is placed, but "
-                                  "confirm_order has NOT succeeded. If the retailer clearly said yes to the read-back you "
-                                  "just gave, call confirm_order now; otherwise read the order back and ask for confirmation.")
-                elif self._asks_unverified_confirmation(candidate):
-                    # Guard: a confirmation question must come with a code-checked read-back.
-                    lines = "; ".join(self._line_texts()) or "EMPTY"
-                    correction = ("[SYSTEM CHECK, not the retailer] You asked for confirmation without read_back_order. "
-                                  f"The order in the system is: {lines}. If the retailer just said yes to your read-back, "
-                                  "call confirm_order. Otherwise call set_item / remove_item so the system matches what "
-                                  "the retailer asked for, then call read_back_order.")
-                elif self._claims_unrecorded_dnc(candidate):
-                    correction = ("[SYSTEM CHECK, not the retailer] You told the retailer they will not be called again, "
-                                  "but nothing is recorded. If they asked never to be called, call set_do_not_call now; "
-                                  "if they only meant 'not now', call schedule_callback instead and do not promise removal.")
-                elif self._offers_declined(candidate):
-                    correction = ("[SYSTEM CHECK, not the retailer] You are offering an item the retailer already REFUSED "
-                                  f"this call ({', '.join(self.declined.values())}). Do not offer it. If they need nothing "
-                                  "else, call read_back_order; otherwise ask about a different item.")
-                elif self._promises_unrecorded_escalation(candidate):
-                    correction = ("[SYSTEM CHECK, not the retailer] You promised that a person will follow up, but no "
-                                  "escalation is recorded. Call log_issue now: type='complaint' for a problem with a past "
-                                  "order or service, type='human_request' if they want to speak to a person; escalate=true; "
-                                  "details = what the retailer said (product, quantities, dates).")
-                elif self._claims_cancelled_confirmed(candidate):
-                    correction = ("[SYSTEM CHECK, not the retailer] The order is CONFIRMED and you cannot cancel it. "
-                                  "Call log_issue(type='other', details=<what the retailer wants changed>, escalate=true), "
-                                  "then tell the retailer a representative will call them about the change.")
-                if correction and not claim_retry_used and identity_ok:
-                    claim_retry_used = True
-                    # tool_choice=required: the model must ACT (set_item / read_back / confirm / log_issue),
-                    # not just rephrase (observed: an 'auto' retry produced the same phantom text).
-                    reply = self.llm.chat(self._request_messages(correction=correction), TOOLS, tool_choice="required")
-                    tokens += reply.prompt_tokens + reply.completion_tokens
-                    failovers += reply.failovers
-                    msg = reply.message
-                    calls = msg.get("tool_calls") or []
-                    if not calls:
-                        candidate = self._safe_fallback((msg.get("content") or "").strip(), tools_used, seen_calls)
+        force_note = self._apply_relative_change(retailer_text, tools_used) or self._needs_action(retailer_text)
+        relative_done = bool(tools_used and tools_used[-1]["args"].get("decided_by") == "code"
+                             and tools_used[-1]["tool"] == "set_item")
+        try:
+            for round_no in range(MAX_TOOL_ROUNDS):
+                tools, choice = self._phase_tools(identity_checked_this_turn)
+                note = None
+                if round_no == 0 and force_note and tools is TOOLS:
+                    # after a code-applied change the model only has to SAY it: no forced tool call
+                    choice, note = ("auto" if relative_done else "required"), force_note
+                reply = self.llm.chat(self._request_messages(correction=note), tools, tool_choice=choice)
+                identity_checked_this_turn = identity_checked_this_turn or any(
+                    tc["function"]["name"] == "confirm_identity" for tc in (reply.message.get("tool_calls") or []))
+                tokens += reply.prompt_tokens + reply.completion_tokens
+                provider = reply.provider
+                failovers += reply.failovers
+                msg = reply.message
+                calls = msg.get("tool_calls") or []
                 if not calls:
-                    self.messages.append(msg)
-                    text = candidate
+                    candidate = (msg.get("content") or "").strip()
+                    correction = None
+                    if self._claims_unplaced_order(candidate):
+                        # Guard: never let the agent say "order placed" when code says it isn't.
+                        correction = ("[SYSTEM CHECK, not the retailer] You were about to say the order is placed, but "
+                                      "confirm_order has NOT succeeded. If the retailer clearly said yes to the read-back you "
+                                      "just gave, call confirm_order now; otherwise read the order back and ask for confirmation.")
+                    elif self._asks_unverified_confirmation(candidate):
+                        # Guard: a confirmation question must come with a code-checked read-back.
+                        lines = "; ".join(self._line_texts()) or "EMPTY"
+                        correction = ("[SYSTEM CHECK, not the retailer] You asked for confirmation without read_back_order. "
+                                      f"The order in the system is: {lines}. If the retailer just said yes to your read-back, "
+                                      "call confirm_order. Otherwise call set_item / remove_item so the system matches what "
+                                      "the retailer asked for, then call read_back_order.")
+                    elif self._claims_unrecorded_dnc(candidate):
+                        correction = ("[SYSTEM CHECK, not the retailer] You told the retailer they will not be called again, "
+                                      "but nothing is recorded. If they asked never to be called, call set_do_not_call now; "
+                                      "if they only meant 'not now', call schedule_callback instead and do not promise removal.")
+                    elif self._offers_declined(candidate):
+                        correction = ("[SYSTEM CHECK, not the retailer] You are offering an item the retailer already REFUSED "
+                                      f"this call ({', '.join(self.declined.values())}). Do not offer it. If they need nothing "
+                                      "else, call read_back_order; otherwise ask about a different item.")
+                    elif self._promises_unrecorded_escalation(candidate):
+                        correction = ("[SYSTEM CHECK, not the retailer] You promised that a person will follow up, but no "
+                                      "escalation is recorded. Call log_issue now: type='complaint' for a problem with a past "
+                                      "order or service, type='human_request' if they want to speak to a person; escalate=true; "
+                                      "details = what the retailer said (product, quantities, dates).")
+                    elif self._claims_cancelled_confirmed(candidate):
+                        correction = ("[SYSTEM CHECK, not the retailer] The order is CONFIRMED and you cannot cancel it. "
+                                      "Call log_issue(type='other', details=<what the retailer wants changed>, escalate=true), "
+                                      "then tell the retailer a representative will call them about the change.")
+                    if correction and not claim_retry_used and identity_ok:
+                        claim_retry_used = True
+                        # tool_choice=required: the model must ACT (set_item / read_back / confirm / log_issue),
+                        # not just rephrase (observed: an 'auto' retry produced the same phantom text).
+                        reply = self.llm.chat(self._request_messages(correction=correction), TOOLS, tool_choice="required")
+                        tokens += reply.prompt_tokens + reply.completion_tokens
+                        failovers += reply.failovers
+                        msg = reply.message
+                        calls = msg.get("tool_calls") or []
+                        if not calls:
+                            candidate = self._safe_fallback((msg.get("content") or "").strip(), tools_used, seen_calls)
+                    if not calls:
+                        self.messages.append(msg)
+                        text = candidate
+                        break
+                self.messages.append(msg)
+                for tc in calls:
+                    name = tc["function"]["name"]
+                    try:
+                        args = json.loads(tc["function"].get("arguments") or "{}")
+                    except json.JSONDecodeError:
+                        args = {}
+                    result = self._run_tool(name, args, seen_calls)
+                    tools_used.append({"tool": name, "args": args, "result": result})
+                    self.messages.append({"role": "tool", "tool_call_id": tc["id"], "content": json.dumps(result, ensure_ascii=False)})
+                if self.ended and (msg.get("content") or "").strip():
+                    text = msg["content"].strip()
                     break
-            self.messages.append(msg)
-            for tc in calls:
-                name = tc["function"]["name"]
-                try:
-                    args = json.loads(tc["function"].get("arguments") or "{}")
-                except json.JSONDecodeError:
-                    args = {}
-                result = self._run_tool(name, args, seen_calls)
-                tools_used.append({"tool": name, "args": args, "result": result})
-                self.messages.append({"role": "tool", "tool_call_id": tc["id"], "content": json.dumps(result, ensure_ascii=False)})
-            if self.ended and (msg.get("content") or "").strip():
-                text = msg["content"].strip()
-                break
+        except RuntimeError as e:   # every LLM provider failed (D25): code says something TRUE, never crash
+            failovers.append(str(e)[:200])
+            text = self._outage_line(tools_used)
         if self._claims_unplaced_order(text) or self._claims_cancelled_confirmed(text) or \
                 (identity_ok and self._promises_unrecorded_escalation(text)):
             text = self._safe_fallback(text, tools_used, seen_calls)   # last line of defence, e.g. text sent with end_call
         text = self._ensure_read_back_spoken(speakable(text))
-        if self._ask_confirm_after_read_back:
-            self._ask_confirm_after_read_back = False
-            text = f"{text} {self._lang_phrase(CONFIRM_QUESTION)}".strip()
         if self.read_back_spoken_at == spoken_at_before and self.order.status == "draft" and text:
             # Guard (observed CS17: read-back of x5, then the model SAID "x3" without set_item, retailer said
             # yes, and x5 was confirmed). A "yes" only counts for a read-back in the agent's LAST turn: any

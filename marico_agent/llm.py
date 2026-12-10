@@ -28,6 +28,7 @@ RATE_LIMIT_COOLDOWN_S = 60
 MAX_RATE_LIMIT_RETRIES = 2      # when every provider is rate-limited: wait and retry
 RATE_LIMIT_RETRY_WAIT_S = 3     # 3 s, then 6 s
 SERVER_ERROR_COOLDOWN_S = 20
+ACCOUNT_ERROR_COOLDOWN_S = 3600   # 401/402/403: key, billing or access problem on that provider
 
 
 @dataclass
@@ -131,6 +132,13 @@ class LLM:
                 # Exception to "don't fail over on 4xx": some providers (Groq) validate the
                 # MODEL's tool call server-side and return 400 when the model got it wrong.
                 # That is a model error, not ours, so another provider may succeed.
+                if e.status_code in (401, 402, 403):
+                    # Account-level problem on THIS provider (observed 10 Dec 02:50: Cerebras began returning
+                    # 402 "Payment required" and the call crashed). Our request is fine; another provider can
+                    # serve it. Bench the provider for an hour instead of retrying it every turn.
+                    p.benched_until = time.time() + ACCOUNT_ERROR_COOLDOWN_S
+                    failovers.append(f"{p.name}: HTTP {e.status_code} (account)")
+                    continue
                 if e.status_code == 413:   # request too large for this provider's limits: another may accept it
                     failovers.append(f"{p.name}: request too large")
                     continue

@@ -194,3 +194,18 @@ Same 9 scenarios (CS01, 03, 04, 05, 07, 13, 17, T1, H2), one run each, with a si
 
 - **Not a refusal:** "స్టాక్ లేదు" (no stock) means they *need* it, so "ledu/లేదు" is deliberately not a refusal word. This has a test.
 - **Known weakness:** The refused item is identified from the agent's last sentence. If that sentence names two products, nothing is recorded, and the model's own judgement remains.
+
+### D24. Relative quantity changes are computed by code; read-back fix
+- **Observed (candidate's voice call, twice):** "ఈసారి 9 పంపమంటారా?" → "1 తక్కువ పంపండి" (one less), and the model set **1**. Same for a trial of 3, which became 1.
+- **Decision:** If the agent's last question proposed a number for one product, and the reply is "N less" or "N more" (digits or number words), code sets proposal ± N and tells the model to state it. The product is the one most recently named in the agent's last two turns, because the proposal often omits the name. If code cannot resolve it (no proposal), the model handles it, but `set_item` rejects a "set" equal to the delta and returns the computed number.
+- **Why code:** It's arithmetic on facts code already has, and the model failed it twice in a row.
+- **Not covered on purpose:** "inko 10 kavali" after "how many on the shelf?" means *order 10*, not 10 more, so with no proposal code does not act.
+- **Read-back bug found in the same replay (mine):** A second read-back of an *unchanged* order was not counted as spoken, so D19 invalidated the earlier one and "కన్ఫర్మ్ చేయండి" could never confirm. Fix: if `read_back_order` was called this turn, the lines are spoken this turn. The code-built lines now go **before** the confirmation question, so the retailer's yes answers the question right after the order they heard.
+
+### D25. No LLM available: code says something true, the call never crashes
+- **Observed (10 Dec 02:50–02:55):** Cerebras began returning HTTP 402 ("Payment required") for every request, and Gemini and Groq were rate-limited at the same moment. The call crashed with "All LLM providers failed" right after code had confirmed the order.
+- **Decision:**
+  1. HTTP 401/402/403 is an account problem on that provider: fail over and bench it for an hour (previously these were raised).
+  2. If every provider fails, code speaks a fixed line in the retailer's language. If the order is confirmed: "thank you, your order is confirmed" (true, code confirmed it). Otherwise: apologise, book a callback (logged), and say we will call back.
+- **Why:** On free tiers, an outage during the demo is likely, not hypothetical. The order is already safe in code, and the line must not go dead or say something false.
+- **Provider order** is now Gemini → Groq → Cerebras while Cerebras returns 402. **Known weakness:** Free-tier capacity is the largest demo risk. Groq's 8K tokens/min is below our 4–15K-token requests, so Groq is a backup for short turns only.
